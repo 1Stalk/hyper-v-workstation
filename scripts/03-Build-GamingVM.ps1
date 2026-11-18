@@ -194,11 +194,15 @@ try {
     Set-ItemProperty -Path $telemetryPath -Name "MaxTelemetryAllowed" -Value 0 -Type DWord -Force
     Set-ItemProperty -Path $telemetryPath -Name "DoNotShowFeedbackNotifications" -Value 1 -Type DWord -Force
 
-    # B. Disable Windows Consumer Features / Cloud Content
+    # B. Disable Windows Consumer Features / Cloud Content & Bypass OOBE network check
     $cloudContent = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows\CloudContent"
     if (-not (Test-Path $cloudContent)) { New-Item -Path $cloudContent -Force | Out-Null }
     Set-ItemProperty -Path $cloudContent -Name "DisableWindowsConsumerFeatures" -Value 1 -Type DWord -Force
     Set-ItemProperty -Path $cloudContent -Name "DisableSoftLanding" -Value 1 -Type DWord -Force
+
+    $oobeRegKey = "HKLM:\Offline_SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE"
+    if (-not (Test-Path $oobeRegKey)) { New-Item -Path $oobeRegKey -Force | Out-Null }
+    Set-ItemProperty -Path $oobeRegKey -Name "BypassNRO" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
 
     # C. Enable Remote Desktop
     $tsKey = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
@@ -276,31 +280,30 @@ if (Test-Path $cleanIdSrc) {
 Write-Host "[+] Injecting unattend.xml..." -ForegroundColor Green
 $unattendXml = @"
 <?xml version="1.0" encoding="utf-8"?>
-<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
     <settings pass="specialize">
-        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
             <InputLocale>0409:00000409;0419:00000419</InputLocale>
             <SystemLocale>ru-RU</SystemLocale>
             <UILanguage>ru-RU</UILanguage>
             <UserLocale>ru-RU</UserLocale>
         </component>
-        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
             <ComputerName>$VMName</ComputerName>
             <TimeZone>Russian Standard Time</TimeZone>
         </component>
     </settings>
     <settings pass="oobeSystem">
-        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+        <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
             <InputLocale>0409:00000409;0419:00000419</InputLocale>
             <SystemLocale>ru-RU</SystemLocale>
             <UILanguage>ru-RU</UILanguage>
             <UserLocale>ru-RU</UserLocale>
         </component>
-        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+        <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
             <OOBE>
                 <HideEULAPage>true</HideEULAPage>
-                <HideLocalAccountScreen>true</HideLocalAccountScreen>
-                <HideOEMRegistrationScreens>true</HideOEMRegistrationScreens>
+                <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
                 <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
                 <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
                 <ProtectYourPC>3</ProtectYourPC>
@@ -335,11 +338,11 @@ $unattendXml = @"
 
 $pantherDir = "${winLetter}:\Windows\Panther"
 if (-not (Test-Path $pantherDir)) { New-Item -ItemType Directory -Path $pantherDir -Force | Out-Null }
-[System.IO.File]::WriteAllText("$pantherDir\unattend.xml", $unattendXml, [System.Text.UTF8Encoding]::new($true))
+[System.IO.File]::WriteAllText("$pantherDir\unattend.xml", $unattendXml, [System.Text.UTF8Encoding]::new($false))
 
 $sysprepDir = "${winLetter}:\Windows\System32\Sysprep"
 if (-not (Test-Path $sysprepDir)) { New-Item -ItemType Directory -Path $sysprepDir -Force | Out-Null }
-[System.IO.File]::WriteAllText("$sysprepDir\unattend.xml", $unattendXml, [System.Text.UTF8Encoding]::new($true))
+[System.IO.File]::WriteAllText("$sysprepDir\unattend.xml", $unattendXml, [System.Text.UTF8Encoding]::new($false))
 
 # SetupComplete.cmd
 $setupScriptsDir = "${winLetter}:\Windows\Setup\Scripts"

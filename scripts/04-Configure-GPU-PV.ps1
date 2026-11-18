@@ -227,6 +227,19 @@ try {
         }
     }
 
+    # Update ComputerName and sanitize Windows 11 unattend.xml tags if present
+    $pantherXml = "${winLetter}:\Windows\Panther\unattend.xml"
+    $sysprepXml = "${winLetter}:\Windows\System32\Sysprep\unattend.xml"
+    foreach ($xmlPath in @($pantherXml, $sysprepXml)) {
+        if (Test-Path $xmlPath) {
+            $xmlContent = [System.IO.File]::ReadAllText($xmlPath)
+            $xmlContent = $xmlContent -replace '<ComputerName>.*?</ComputerName>', "<ComputerName>$VMName</ComputerName>"
+            $xmlContent = $xmlContent -replace '(?m)^\s*<HideLocalAccountScreen>.*?</HideLocalAccountScreen>\r?\n?', ''
+            $xmlContent = $xmlContent -replace '<(/?)HideOEMRegistrationScreens>', '<$1HideOEMRegistrationScreen>'
+            [System.IO.File]::WriteAllText($xmlPath, $xmlContent, [System.Text.UTF8Encoding]::new($false))
+        }
+    }
+
 } finally {
     if (Test-Path "HKLM:\VM1_SOFTWARE") {
         [GC]::Collect()
