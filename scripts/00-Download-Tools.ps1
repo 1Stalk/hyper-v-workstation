@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     00-Download-Tools.ps1 - Automated Prerequisites & Third-Party Binaries Downloader.
 .DESCRIPTION
@@ -73,7 +73,7 @@ function Download-FileWithProgress([string]$url, [string]$destination) {
 }
 
 # 1. Check / Download sing-box
-Write-Host "[1/5] Checking Sing-box proxy engine..." -ForegroundColor Cyan
+Write-Host "[1/6] Checking Sing-box proxy engine..." -ForegroundColor Cyan
 $singBoxExe = Join-Path $SingBoxDir "sing-box.exe"
 if (-not $Force -and (Test-Path $singBoxExe)) {
     Write-Host "    [OK] sing-box.exe is already present." -ForegroundColor Green
@@ -114,7 +114,7 @@ if (-not $Force -and (Test-Path $singBoxExe)) {
 }
 
 # 2. Check / Download Sunshine MSI
-Write-Host "`n[2/5] Checking Sunshine Game Streaming Host..." -ForegroundColor Cyan
+Write-Host "`n[2/6] Checking Sunshine Game Streaming Host..." -ForegroundColor Cyan
 $sunshineMsi = Join-Path $StagingDir "sunshine.msi"
 if (-not $Force -and (Test-Path $sunshineMsi)) {
     Write-Host "    [OK] sunshine.msi is already present." -ForegroundColor Green
@@ -139,7 +139,7 @@ if (-not $Force -and (Test-Path $sunshineMsi)) {
 }
 
 # 3. Check / Download Virtual Display Driver (VDD)
-Write-Host "`n[3/5] Checking Virtual Display Driver (VDD)..." -ForegroundColor Cyan
+Write-Host "`n[3/6] Checking Virtual Display Driver (VDD)..." -ForegroundColor Cyan
 $vddDir = Join-Path $StagingDir "VDD\VirtualDisplayDriver"
 $vddDll = Join-Path $vddDir "MttVDD.dll"
 if (-not $Force -and (Test-Path $vddDll)) {
@@ -174,7 +174,7 @@ if (-not $Force -and (Test-Path $vddDll)) {
 }
 
 # 4. Check / Download NefCon
-Write-Host "`n[4/5] Checking NefCon driver management CLI..." -ForegroundColor Cyan
+Write-Host "`n[4/6] Checking NefCon driver management CLI..." -ForegroundColor Cyan
 $nefconExe = Join-Path $StagingDir "nefcon\x64\nefconw.exe"
 if (-not $Force -and (Test-Path $nefconExe)) {
     Write-Host "    [OK] nefconw.exe is already present." -ForegroundColor Green
@@ -199,7 +199,7 @@ if (-not $Force -and (Test-Path $nefconExe)) {
 }
 
 # 5. Check / Download Sysinternals VolumeId
-Write-Host "`n[5/5] Checking Sysinternals VolumeId..." -ForegroundColor Cyan
+Write-Host "`n[5/6] Checking Sysinternals VolumeId..." -ForegroundColor Cyan
 $volExe = Join-Path $StagingDir "Volumeid64.exe"
 if (-not $Force -and (Test-Path $volExe)) {
     Write-Host "    [OK] Volumeid64.exe is already present." -ForegroundColor Green
@@ -231,14 +231,47 @@ if (-not $Force -and (Test-Path $volExe)) {
     }
 }
 
-# Optional Moonlight check on host
-Write-Host "`n[*] Checking Moonlight client on host..." -ForegroundColor Gray
+# 6. Check / Download Moonlight Game Streaming Client
+Write-Host "`n[6/6] Checking Moonlight Game Streaming Client..." -ForegroundColor Cyan
 $installedMoonlight = "C:\Program Files\Moonlight Game Streaming\Moonlight.exe"
-if (Test-Path $installedMoonlight) {
-    Write-Host "    [OK] Moonlight installed in Program Files." -ForegroundColor Green
+$portableMoonlight = Join-Path $MoonlightDir "Moonlight.exe"
+$setupMoonlight = Join-Path $MoonlightDir "MoonlightSetup.exe"
+
+if (-not $Force -and ((Test-Path $installedMoonlight) -or (Test-Path $portableMoonlight))) {
+    if (Test-Path $installedMoonlight) {
+        Write-Host "    [OK] Moonlight is installed on host (C:\Program Files\Moonlight Game Streaming\)." -ForegroundColor Green
+    }
+    if (Test-Path $portableMoonlight) {
+        Write-Host "    [OK] Moonlight Portable is ready in tools\moonlight\." -ForegroundColor Green
+    }
+    if (Test-Path $setupMoonlight) {
+        Write-Host "    [OK] Moonlight Setup installer is ready in tools\moonlight\." -ForegroundColor Green
+    }
+} elseif ($CheckOnly) {
+    Write-Host "    [MISSING] Moonlight client not found." -ForegroundColor Yellow
 } else {
-    Write-Host "    [!] Notice: Moonlight is not installed in standard directory." -ForegroundColor Yellow
-    Write-Host "        Download Moonlight client: https://github.com/moonlight-stream/moonlight-qt/releases/latest" -ForegroundColor Gray
+    Write-Host "    Fetching Moonlight client release from GitHub..." -ForegroundColor Yellow
+    try {
+        $moonlightRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/moonlight-stream/moonlight-qt/releases/latest" -UserAgent "PowerShell"
+        $portableAsset = $moonlightRelease.assets | Where-Object { $_.name -like "*Portable-x64*.zip" } | Select-Object -First 1
+        $setupAsset = $moonlightRelease.assets | Where-Object { $_.name -like "*Setup*.exe" } | Select-Object -First 1
+
+        if ($portableAsset -and (-not (Test-Path $portableMoonlight))) {
+            $moonlightZip = Join-Path $MoonlightDir "MoonlightPortable.zip"
+            Download-FileWithProgress -url $portableAsset.browser_download_url -destination $moonlightZip
+            Write-Host "    Extracting Moonlight Portable..." -ForegroundColor Gray
+            Expand-Archive -Path $moonlightZip -DestinationPath $MoonlightDir -Force
+            Remove-Item $moonlightZip -Force -ErrorAction SilentlyContinue
+            Write-Host "    [+] Moonlight Portable successfully staged in tools\moonlight\." -ForegroundColor Green
+        }
+        if ($setupAsset -and (-not (Test-Path $setupMoonlight))) {
+            Download-FileWithProgress -url $setupAsset.browser_download_url -destination $setupMoonlight
+            Write-Host "    [+] Moonlight Host Installer successfully staged in tools\moonlight\." -ForegroundColor Green
+        }
+    } catch {
+        Write-Warning "    Failed to auto-download Moonlight: $_"
+        Write-Host "    Please download Moonlight manually: https://github.com/moonlight-stream/moonlight-qt/releases/latest" -ForegroundColor Yellow
+    }
 }
 
 # Summary and Checklist
@@ -255,14 +288,15 @@ if ($foundIso) {
 }
 
 # 2. Desktop software check
-$desktopItems = Get-ChildItem -Path $SoftwareDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike ".*" -and $_.Name -notlike "README*" -and $_.Extension -ne ".md" }
+$desktopItems = Get-ChildItem -LiteralPath $SoftwareDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin @(".gitkeep", "README.md", "Thumbs.db", "desktop.ini") }
 if ($desktopItems) {
     Write-Host "[OK] Desktop software tools ($($desktopItems.Count) item(s)) ready for guest deployment:" -ForegroundColor Green
     foreach ($df in $desktopItems) {
-        Write-Host "     - $($df.Name)" -ForegroundColor Gray
+        $tag = if ($df.PSIsContainer) { "[DIR] " } else { "" }
+        Write-Host "     - $tag$($df.Name)" -ForegroundColor Gray
     }
 } else {
-    Write-Host "[!] Recommended: Put installer exes (Chrome, RustDesk, etc.) into 'software\desktop\'" -ForegroundColor Yellow
+    Write-Host "[!] Recommended: Put installers/folders (Chrome, RustDesk, etc.) into 'software\desktop\'" -ForegroundColor Yellow
 }
 
 # 3. GPU-PV Host check

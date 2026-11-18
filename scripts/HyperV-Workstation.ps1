@@ -463,6 +463,18 @@ if (Test-Path $proxyManagerScript) {
 }
 
 $MoonlightExe = "C:\Program Files\Moonlight Game Streaming\Moonlight.exe"
+if (-not (Test-Path $MoonlightExe)) {
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $localMoonlight = Join-Path $repoRoot "tools\moonlight\Moonlight.exe"
+    if (Test-Path $localMoonlight) {
+        $MoonlightExe = $localMoonlight
+    } else {
+        $userMoonlight = Join-Path $env:LOCALAPPDATA "Programs\Moonlight Game Streaming\Moonlight.exe"
+        if (Test-Path $userMoonlight) {
+            $MoonlightExe = $userMoonlight
+        }
+    }
+}
 
 function Write-ConsoleLog([string]$msg) {
     $time = (Get-Date).ToString("HH:mm:ss")
@@ -750,7 +762,16 @@ $BtnOpenStream.Add_Click({
     }
 
     if (-not (Test-Path $MoonlightExe)) {
-        [System.Windows.MessageBox]::Show("Клиент Moonlight не найден по пути:`n$MoonlightExe", "Moonlight не найден", "OK", "Error")
+        $repoRoot = Split-Path $PSScriptRoot -Parent
+        $setupExe = Join-Path $repoRoot "tools\moonlight\MoonlightSetup.exe"
+        if (Test-Path $setupExe) {
+            $res = [System.Windows.MessageBox]::Show("Клиент Moonlight не найден.`n`nОбнаружен установщик:`n$setupExe`n`nЗапустить установку Moonlight сейчас?", "Moonlight не найден", "YesNo", "Question")
+            if ($res -eq "Yes") {
+                Start-Process -FilePath $setupExe
+            }
+            return
+        }
+        [System.Windows.MessageBox]::Show("Клиент Moonlight не найден по пути:`n$MoonlightExe`nУстановите Moonlight или поместите в tools\moonlight\", "Moonlight не найден", "OK", "Error")
         return
     }
 

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Prepares and stages host NVIDIA drivers, Virtual Display Driver, Sunshine, and Anti-VM HWID Spoofing tools.
 .DESCRIPTION
@@ -142,14 +142,19 @@ Copy-Item -Path $sunshineMsiSource -Destination "$guestSetupStaging\sunshine.msi
 Write-Host "[+] Staging desktop tools..." -ForegroundColor Cyan
 $destDesktopTools = Join-Path $guestSetupStaging "desktop_tools"
 New-Item -ItemType Directory -Path $destDesktopTools -Force | Out-Null
-if ($DesktopToolsSource -and (Test-Path $DesktopToolsSource)) {
-    $toolsToStage = Get-ChildItem -Path $DesktopToolsSource | Where-Object { $_.Name -notlike ".*" -and $_.Name -notlike "README*" -and $_.Extension -ne ".md" }
-    foreach ($item in $toolsToStage) {
-        Copy-Item -Path $item.FullName -Destination $destDesktopTools -Recurse -Force
+if ($DesktopToolsSource -and (Test-Path -LiteralPath $DesktopToolsSource)) {
+    if ($DesktopToolsSource -ne $destDesktopTools) {
+        Get-ChildItem -LiteralPath $destDesktopTools -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Write-Host "    Staged $($toolsToStage.Count) desktop tool(s) from $DesktopToolsSource" -ForegroundColor Gray
+    $toolsToStage = Get-ChildItem -LiteralPath $DesktopToolsSource | Where-Object { $_.Name -notin @(".gitkeep", "README.md", "Thumbs.db", "desktop.ini") }
+    foreach ($item in $toolsToStage) {
+        if ($DesktopToolsSource -ne $destDesktopTools) {
+            Copy-Item -LiteralPath $item.FullName -Destination $destDesktopTools -Recurse -Force
+        }
+    }
+    Write-Host "    Staged $($toolsToStage.Count) desktop item(s) (files/folders) from $DesktopToolsSource" -ForegroundColor Gray
 } else {
-    Write-Host "    [!] Notice: No desktop tools directory found ($DesktopToolsSource). Place installers in software\desktop" -ForegroundColor Yellow
+    Write-Host "    [!] Notice: No desktop tools directory found ($DesktopToolsSource). Place files or folders in software\desktop" -ForegroundColor Yellow
 }
 
 # 8. Stage Sysinternals Volumeid64 and HWID Spoofing/Verification scripts
@@ -299,20 +304,20 @@ powercfg /change standby-timeout-ac 0 2>$null
 powercfg /change hibernate-timeout-ac 0 2>$null
 powercfg -h off 2>$null
 
-# 9. Deploy strictly 5 initial installers to Public Desktop (ChromeSetup, RealVNC, RustDesk, Winhance, WinRAR)
-Write-Host "[+] Configuring Public Desktop tools (Strict 5 installers, no duplicates)..."
+# 9. Deploy all desktop tools (files and folders) to Public Desktop
+Write-Host "[+] Configuring Public Desktop tools..."
 $publicDesktop = "C:\Users\Public\Desktop"
 if (-not (Test-Path $publicDesktop)) {
     New-Item -ItemType Directory -Path $publicDesktop -Force -ErrorAction SilentlyContinue | Out-Null
 }
 
-# Clean any existing bat, ps1, or leftovers from Public Desktop
-Remove-Item -Path "$publicDesktop\*.bat", "$publicDesktop\*.ps1", "$publicDesktop\*AntiOS*" -Force -ErrorAction SilentlyContinue
+# Clean any legacy AntiOS leftovers from Public Desktop
+Remove-Item -Path "$publicDesktop\*AntiOS*" -Force -Recurse -ErrorAction SilentlyContinue
 
-# Copy all software installers to Public\Desktop
+# Copy all software files and folders to Public\Desktop
 if (Test-Path "C:\Setup\desktop_tools") {
-    Get-ChildItem -Path "C:\Setup\desktop_tools" | Where-Object { $_.Name -notlike ".*" -and $_.Name -notlike "README*" -and $_.Extension -ne ".md" } | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination $publicDesktop -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath "C:\Setup\desktop_tools" | Where-Object { $_.Name -notin @(".gitkeep", "README.md", "Thumbs.db", "desktop.ini") } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $publicDesktop -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 

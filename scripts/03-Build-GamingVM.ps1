@@ -230,26 +230,31 @@ try {
     reg unload HKLM\Offline_SOFTWARE 2>&1 | Out-Null
 }
 
-# 9. Deploy Desktop Tools to Guest Desktop
-Write-Host "[+] Deploying desktop tools to Guest Public Desktop..." -ForegroundColor Green
+# 9. Deploy Desktop Tools to Guest Desktop & sync C:\Setup\desktop_tools
+Write-Host "[+] Deploying desktop tools (files and folders) to Guest Public Desktop..." -ForegroundColor Green
 $publicDesktop = "${winLetter}:\Users\Public\Desktop"
 New-Item -ItemType Directory -Path $publicDesktop -Force -ErrorAction SilentlyContinue | Out-Null
 
-# Clean any existing scripts or leftovers from Public Desktop
-Remove-Item -Path "$publicDesktop\*.bat", "$publicDesktop\*.ps1", "$publicDesktop\*AntiOS*" -Force -ErrorAction SilentlyContinue
+# Clean any legacy AntiOS leftovers from Public Desktop
+Remove-Item -Path "$publicDesktop\*AntiOS*" -Force -Recurse -ErrorAction SilentlyContinue
 
-# Copy all software installers to Public\Desktop
-if ($DesktopToolsSource -and (Test-Path $DesktopToolsSource)) {
-    Get-ChildItem -Path $DesktopToolsSource | Where-Object { $_.Name -notlike ".*" -and $_.Name -notlike "README*" -and $_.Extension -ne ".md" } | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination $publicDesktop -Recurse -Force -ErrorAction SilentlyContinue
+$setupDesktopTools = "${winLetter}:\Setup\desktop_tools"
+New-Item -ItemType Directory -Path $setupDesktopTools -Force -ErrorAction SilentlyContinue | Out-Null
+
+# Copy all software files and folders to Public\Desktop and sync C:\Setup\desktop_tools
+if ($DesktopToolsSource -and (Test-Path -LiteralPath $DesktopToolsSource)) {
+    Get-ChildItem -LiteralPath $setupDesktopTools -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $DesktopToolsSource | Where-Object { $_.Name -notin @(".gitkeep", "README.md", "Thumbs.db", "desktop.ini") } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $publicDesktop -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $_.FullName -Destination $setupDesktopTools -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-# Clean up any copies from Default\Desktop and Gamer\Desktop to prevent duplicate icons in Windows Explorer
+# Clean up any legacy copies from Default\Desktop and Gamer\Desktop to prevent duplicate icons in Windows Explorer
 $duplicateTargets = @("${winLetter}:\Users\Default\Desktop", "${winLetter}:\Users\Gamer\Desktop")
 foreach ($dupDir in $duplicateTargets) {
     if (Test-Path $dupDir) {
-        Remove-Item -Path "$dupDir\*.bat", "$dupDir\*.ps1", "$dupDir\*AntiOS*" -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path "$dupDir\*AntiOS*" -Force -Recurse -ErrorAction SilentlyContinue
     }
 }
 
