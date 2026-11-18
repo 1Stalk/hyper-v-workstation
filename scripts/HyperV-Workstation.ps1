@@ -883,10 +883,13 @@ function Show-PairMoonlightDialog {
 function Show-CloneVMDialog {
     param([string]$defaultName, [string]$defaultIp)
     try {
+        $defaultSkipSunshine = Test-Path (Join-Path (Split-Path $PSScriptRoot -Parent) "staging\guest_setup\no_sunshine.flag")
+        $chkCheckedAttr = if ($defaultSkipSunshine) { "True" } else { "False" }
+
         [xml]$cloneXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Клонирование виртуальной машины" Height="270" Width="400"
+        Title="Клонирование виртуальной машины" Height="305" Width="410"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#18181b" Foreground="#f4f4f5" FontFamily="Segoe UI">
     <Window.Resources>
@@ -909,6 +912,7 @@ function Show-CloneVMDialog {
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -922,7 +926,9 @@ function Show-CloneVMDialog {
             <TextBox Name="TxtCloneIp" Text="$defaultIp"/>
         </StackPanel>
 
-        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+        <CheckBox Grid.Row="2" Name="ChkCloneSkipSunshine" Content="Не устанавливать и не настраивать Sunshine" IsChecked="$chkCheckedAttr" Foreground="#d4d4d8" FontSize="12" Margin="0,2,0,10"/>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
             <Button Name="BtnDoClone" Content="➕ Создать клон" Margin="0,0,8,0" Padding="16,6" Background="#2563eb" Foreground="#ffffff" BorderBrush="#3b82f6" FontWeight="Bold" Cursor="Hand"/>
             <Button Name="BtnCancelClone" Content="Отмена" Padding="14,6" Background="#27272a" Foreground="#a1a1aa" BorderBrush="#3f3f46" Cursor="Hand"/>
         </StackPanel>
@@ -933,10 +939,11 @@ function Show-CloneVMDialog {
         $dlg = [Windows.Markup.XamlReader]::Load($reader)
         $dlg.Owner = $window
 
-        $TxtCloneName   = $dlg.FindName("TxtCloneName")
-        $TxtCloneIp     = $dlg.FindName("TxtCloneIp")
-        $BtnDoClone     = $dlg.FindName("BtnDoClone")
-        $BtnCancelClone = $dlg.FindName("BtnCancelClone")
+        $TxtCloneName         = $dlg.FindName("TxtCloneName")
+        $TxtCloneIp           = $dlg.FindName("TxtCloneIp")
+        $ChkCloneSkipSunshine = $dlg.FindName("ChkCloneSkipSunshine")
+        $BtnDoClone           = $dlg.FindName("BtnDoClone")
+        $BtnCancelClone       = $dlg.FindName("BtnCancelClone")
 
         $script:cloneResult = $null
 
@@ -944,7 +951,11 @@ function Show-CloneVMDialog {
             $n = $TxtCloneName.Text.Trim()
             $ip = $TxtCloneIp.Text.Trim()
             if (-not [string]::IsNullOrWhiteSpace($n) -and -not [string]::IsNullOrWhiteSpace($ip)) {
-                $script:cloneResult = [PSCustomObject]@{ Name = $n; IP = $ip }
+                $script:cloneResult = [PSCustomObject]@{
+                    Name = $n
+                    IP = $ip
+                    SkipSunshine = ($ChkCloneSkipSunshine.IsChecked -eq $true)
+                }
                 $dlg.DialogResult = $true
                 $dlg.Close()
             }
@@ -2340,7 +2351,8 @@ $BtnCloneVM.Add_Click({
         Write-ConsoleLog "Запуск процесса клонирования VM '$newName' (IP: $newIP, Диск: $targetVhd)..."
         
         $cloneScript = Join-Path $PSScriptRoot "05-Clone-VM.ps1"
-        $cmd = "& '$cloneScript' -NewVMName '$newName' -NewVHDPath '$targetVhd' -NewGuestIP '$newIP'"
+        $skipSunshineArg = if ($cloneData.SkipSunshine) { "-SkipSunshine" } else { '-SkipSunshine:$false' }
+        $cmd = "& '$cloneScript' -NewVMName '$newName' -NewVHDPath '$targetVhd' -NewGuestIP '$newIP' $skipSunshineArg"
         $fullArgs = "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd; if (`$LASTEXITCODE -ne 0) { Write-Host '`n[!] Ошибка выполнения! Нажмите любую клавишу для закрытия...' -ForegroundColor Red; `$null = `$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') }`""
         
         $proc = Start-Process powershell.exe -ArgumentList $fullArgs -Wait -PassThru

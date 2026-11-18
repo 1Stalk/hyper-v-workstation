@@ -18,12 +18,17 @@ param(
     [int]$CPUCount = 4,
     [int64]$MemoryBytes = 8GB,
     [uint64]$VRAMUnits = 250000000,
-    [string]$DesktopToolsSource = ""
+    [string]$DesktopToolsSource = "",
+    [Alias("SkipStreaming")]
+    [switch]$SkipSunshine
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
+if (-not $PSBoundParameters.ContainsKey('SkipSunshine') -and (Test-Path (Join-Path $RepoRoot "staging\guest_setup\no_sunshine.flag"))) {
+    $SkipSunshine = $true
+}
 if ([string]::IsNullOrWhiteSpace($DesktopToolsSource)) {
     $defaultSoftwareDir = Join-Path $RepoRoot "software\desktop"
     if (Test-Path $defaultSoftwareDir) {
@@ -153,6 +158,13 @@ try {
     # Stage HWID scripts to C:\Setup (NOT to Desktop!)
     $setupDir = "${winLetter}:\Setup"
     New-Item -ItemType Directory -Path $setupDir -Force -ErrorAction SilentlyContinue | Out-Null
+    if ($SkipSunshine) {
+        Write-Host "    -> Sunshine installation disabled for $VMName (-SkipSunshine)" -ForegroundColor DarkGray
+        Remove-Item -Path "$setupDir\sunshine.msi" -Force -ErrorAction SilentlyContinue
+        Set-Content -Path "$setupDir\no_sunshine.flag" -Value "1" -Encoding ASCII
+    } elseif ($PSBoundParameters.ContainsKey('SkipSunshine')) {
+        Remove-Item -Path "$setupDir\no_sunshine.flag" -Force -ErrorAction SilentlyContinue
+    }
     $verifySrc = Join-Path $PSScriptRoot "guest\Verify-HWID.ps1"
     if (Test-Path $verifySrc) {
         Copy-Item -Path $verifySrc -Destination "$setupDir\Verify-HWID.ps1" -Force -ErrorAction SilentlyContinue

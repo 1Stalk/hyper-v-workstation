@@ -19,7 +19,9 @@
 [CmdletBinding()]
 param(
     [switch]$Force,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [Alias("SkipSunshine")]
+    [switch]$SkipStreaming
 )
 
 $ErrorActionPreference = "Stop"
@@ -116,7 +118,9 @@ if (-not $Force -and (Test-Path $singBoxExe)) {
 # 2. Check / Download Sunshine MSI
 Write-Host "`n[2/6] Checking Sunshine Game Streaming Host..." -ForegroundColor Cyan
 $sunshineMsi = Join-Path $StagingDir "sunshine.msi"
-if (-not $Force -and (Test-Path $sunshineMsi)) {
+if ($SkipStreaming) {
+    Write-Host "    [SKIP] Sunshine skipped (-SkipStreaming)." -ForegroundColor DarkGray
+} elseif (-not $Force -and (Test-Path $sunshineMsi)) {
     Write-Host "    [OK] sunshine.msi is already present." -ForegroundColor Green
 } elseif ($CheckOnly) {
     Write-Host "    [MISSING] sunshine.msi is not downloaded." -ForegroundColor Yellow
@@ -237,7 +241,9 @@ $installedMoonlight = "C:\Program Files\Moonlight Game Streaming\Moonlight.exe"
 $portableMoonlight = Join-Path $MoonlightDir "Moonlight.exe"
 $setupMoonlight = Join-Path $MoonlightDir "MoonlightSetup.exe"
 
-if (-not $Force -and ((Test-Path $installedMoonlight) -or (Test-Path $portableMoonlight))) {
+if ($SkipStreaming) {
+    Write-Host "    [SKIP] Moonlight client skipped (-SkipStreaming)." -ForegroundColor DarkGray
+} elseif (-not $Force -and ((Test-Path $installedMoonlight) -or (Test-Path $portableMoonlight))) {
     if (Test-Path $installedMoonlight) {
         Write-Host "    [OK] Moonlight is installed on host (C:\Program Files\Moonlight Game Streaming\)." -ForegroundColor Green
     }

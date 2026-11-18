@@ -21,7 +21,9 @@ param(
     [int]$ImageIndex = 3, # Windows 11 Pro
     [string]$GuestIP = "192.168.100.11",
     [string]$StagingRoot = "",
-    [string]$DesktopToolsSource = ""
+    [string]$DesktopToolsSource = "",
+    [Alias("SkipStreaming")]
+    [switch]$SkipSunshine
 )
 
 $ErrorActionPreference = "Stop"
@@ -362,6 +364,12 @@ Write-Host "[+] Copying Guest Setup packages to ${winLetter}:\Setup..." -Foregro
 $guestSetupTarget = "${winLetter}:\Setup"
 New-Item -ItemType Directory -Path $guestSetupTarget -Force | Out-Null
 Copy-Item -Path "$stagingGuestSetup\*" -Destination $guestSetupTarget -Recurse -Force
+
+if ($SkipSunshine) {
+    Write-Host "[*] Sunshine installation disabled for master image (-SkipSunshine)." -ForegroundColor DarkGray
+    Remove-Item -Path "$guestSetupTarget\sunshine.msi" -Force -ErrorAction SilentlyContinue
+    Set-Content -Path "$guestSetupTarget\no_sunshine.flag" -Value "1" -Encoding ASCII
+}
 
 Set-Content -Path "$guestSetupTarget\ip.txt" -Value $GuestIP -Encoding ASCII
 Set-Content -Path "$guestSetupTarget\vmname.txt" -Value $VMName -Encoding ASCII

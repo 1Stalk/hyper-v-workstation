@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Prepares and stages host NVIDIA drivers, Virtual Display Driver, Sunshine, and Anti-VM HWID Spoofing tools.
 .DESCRIPTION
@@ -11,7 +11,9 @@
 [CmdletBinding()]
 param(
     [string]$StagingRoot = "",
-    [string]$DesktopToolsSource = ""
+    [string]$DesktopToolsSource = "",
+    [Alias("SkipStreaming")]
+    [switch]$SkipSunshine
 )
 
 $ErrorActionPreference = "Stop"
@@ -133,10 +135,22 @@ $nefconTarget = Join-Path $guestSetupStaging "nefcon"
 New-Item -ItemType Directory -Path $nefconTarget -Force | Out-Null
 Copy-Item -Path "$nefconSource\*" -Destination $nefconTarget -Recurse -Force
 
-# 6. Copy Sunshine MSI to guest setup
-Write-Host "[+] Staging Sunshine installer..." -ForegroundColor Cyan
-$sunshineMsiSource = Join-Path $StagingRoot "sunshine.msi"
-Copy-Item -Path $sunshineMsiSource -Destination "$guestSetupStaging\sunshine.msi" -Force
+# 6. Copy Sunshine MSI to guest setup (unless -SkipSunshine)
+$noSunshineFlag = Join-Path $guestSetupStaging "no_sunshine.flag"
+$stagedSunshineMsi = Join-Path $guestSetupStaging "sunshine.msi"
+if ($SkipSunshine) {
+    Write-Host "[*] Skipping Sunshine installer staging (-SkipSunshine)." -ForegroundColor DarkGray
+    Remove-Item -Path $stagedSunshineMsi -Force -ErrorAction SilentlyContinue
+    Set-Content -Path $noSunshineFlag -Value "1" -Encoding ASCII
+} else {
+    Remove-Item -Path $noSunshineFlag -Force -ErrorAction SilentlyContinue
+    Write-Host "[+] Staging Sunshine installer..." -ForegroundColor Cyan
+    $sunshineMsiSource = Join-Path $StagingRoot "sunshine.msi"
+    if (-not (Test-Path -LiteralPath $sunshineMsiSource)) {
+        throw "Sunshine installer not found at $sunshineMsiSource. Run 00-Download-Tools.ps1 or pass -SkipSunshine."
+    }
+    Copy-Item -Path $sunshineMsiSource -Destination $stagedSunshineMsi -Force
+}
 
 # 7. Stage desktop tools (from software\desktop or staging)
 Write-Host "[+] Staging desktop tools..." -ForegroundColor Cyan
@@ -229,37 +243,37 @@ if (Test-Path $nefcon) {
 New-Item -ItemType Directory -Path "C:\VirtualDisplayDriver" -Force -ErrorAction SilentlyContinue | Out-Null
 Copy-Item -Path "C:\Setup\VDD\vdd_settings.xml" -Destination "C:\VirtualDisplayDriver\vdd_settings.xml" -Force -ErrorAction SilentlyContinue
 
-# 3. Install Sunshine
-Write-Host "[+] Installing Sunshine..."
+# 3-5. Install & Configure Sunshine (skipped if C:\Setup\no_sunshine.flag exists or installer absent)
 $sunshineMsi = "C:\Setup\sunshine.msi"
-if (Test-Path $sunshineMsi) {
+if ((Test-Path "C:\Setup\no_sunshine.flag") -or (-not (Test-Path $sunshineMsi))) {
+    Write-Host "[*] Sunshine installation and configuration skipped."
+} else {
+    Write-Host "[+] Installing Sunshine..."
     Start-Process msiexec.exe -ArgumentList "/i `"$sunshineMsi`" /qn /norestart" -Wait
     Start-Sleep -Seconds 5
-}
 
-# 4. Configure Sunshine Credentials and Service
-Write-Host "[+] Configuring Sunshine Service and Admin Credentials..."
-$sunshineExe = "C:\Program Files\Sunshine\sunshine.exe"
-if (-not (Test-Path $sunshineExe)) {
-    $sunshineExe = "C:\Program Files\LizardByte\Sunshine\sunshine.exe"
-}
-if (Test-Path $sunshineExe) {
-    & $sunshineExe --creds admin admin1234
-    
-    $serviceBat = Join-Path (Split-Path $sunshineExe) "scripts\install-service.bat"
-    if (Test-Path $serviceBat) {
-        & cmd.exe /c "`"$serviceBat`""
-    } else {
-        $svcExe = Join-Path (Split-Path $sunshineExe) "tools\sunshinesvc.exe"
-        sc.exe create SunshineService binPath= "`"$svcExe`"" start= auto DisplayName= "Sunshine Service"
-        sc.exe start SunshineService
+    Write-Host "[+] Configuring Sunshine Service and Admin Credentials..."
+    $sunshineExe = "C:\Program Files\Sunshine\sunshine.exe"
+    if (-not (Test-Path $sunshineExe)) {
+        $sunshineExe = "C:\Program Files\LizardByte\Sunshine\sunshine.exe"
     }
-}
+    if (Test-Path $sunshineExe) {
+        & $sunshineExe --creds admin admin1234
+        
+        $serviceBat = Join-Path (Split-Path $sunshineExe) "scripts\install-service.bat"
+        if (Test-Path $serviceBat) {
+            & cmd.exe /c "`"$serviceBat`""
+        } else {
+            $svcExe = Join-Path (Split-Path $sunshineExe) "tools\sunshinesvc.exe"
+            sc.exe create SunshineService binPath= "`"$svcExe`"" start= auto DisplayName= "Sunshine Service"
+            sc.exe start SunshineService
+        }
+    }
 
-# 5. Open Sunshine Firewall Ports in Guest
-Write-Host "[+] Adding Firewall Rules for Sunshine..."
-New-NetFirewallRule -DisplayName "Sunshine TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984,47989,47990,48010 -Profile Any -ErrorAction SilentlyContinue | Out-Null
-New-NetFirewallRule -DisplayName "Sunshine UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    Write-Host "[+] Adding Firewall Rules for Sunshine..."
+    New-NetFirewallRule -DisplayName "Sunshine TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984,47989,47990,48010 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    New-NetFirewallRule -DisplayName "Sunshine UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+}
 
 # 6. Set Static Network IP and register watchdog
 Write-Host "[+] Configuring Static Network IP..."

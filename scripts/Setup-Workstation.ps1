@@ -277,6 +277,9 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                     <TextBox Name="TxtVRAM" Text="1000"/>
                                 </StackPanel>
                             </Grid>
+
+                            <CheckBox Name="ChkSkipStreaming" Content="Не устанавливать и не настраивать Sunshine / Moonlight" Margin="0,10,0,0" FontSize="12"
+                                      ToolTip="Пропускает установку Sunshine в ВМ, правила firewall и скачивание Moonlight (подходит для RealVNC, RustDesk, RDP)"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -465,6 +468,7 @@ $TxtIsoIndex       = $window.FindName("TxtIsoIndex")
 $TxtCPU            = $window.FindName("TxtCPU")
 $TxtRAM            = $window.FindName("TxtRAM")
 $TxtVRAM           = $window.FindName("TxtVRAM")
+$ChkSkipStreaming  = $window.FindName("ChkSkipStreaming")
 
 $ChkStep0 = $window.FindName("ChkStep0"); $StsStep0 = $window.FindName("StsStep0")
 $ChkStep1 = $window.FindName("ChkStep1"); $StsStep1 = $window.FindName("StsStep1")
@@ -569,25 +573,36 @@ function Invoke-Diagnostics {
     }
 
     # 4. Required Binaries
+    $skipStreaming = ($ChkSkipStreaming.IsChecked -eq $true)
     $reqFiles = @(
         @{ Name = "sing-box"; Path = Join-Path $RepoRoot "tools\sing-box\sing-box.exe" },
-        @{ Name = "sunshine"; Path = Join-Path $RepoRoot "staging\sunshine.msi" },
         @{ Name = "VDD";      Path = Join-Path $RepoRoot "staging\VDD\VirtualDisplayDriver\MttVDD.dll" },
         @{ Name = "nefcon";   Path = Join-Path $RepoRoot "staging\nefcon\x64\nefconw.exe" },
         @{ Name = "VolumeId"; Path = Join-Path $RepoRoot "staging\Volumeid64.exe" }
     )
+    if (-not $skipStreaming) {
+        $reqFiles += @{ Name = "sunshine"; Path = Join-Path $RepoRoot "staging\sunshine.msi" }
+    }
     $missing = @()
     foreach ($rf in $reqFiles) {
         if (-not (Test-Path -LiteralPath $rf.Path)) { $missing += $rf.Name }
     }
-    $hasMoonlight = (Test-Path "C:\Program Files\Moonlight Game Streaming\Moonlight.exe") -or (Test-Path (Join-Path $RepoRoot "tools\moonlight\Moonlight.exe"))
-    if (-not $hasMoonlight) { $missing += "Moonlight" }
+    if (-not $skipStreaming) {
+        $hasMoonlight = (Test-Path "C:\Program Files\Moonlight Game Streaming\Moonlight.exe") -or (Test-Path (Join-Path $RepoRoot "tools\moonlight\Moonlight.exe"))
+        if (-not $hasMoonlight) { $missing += "Moonlight" }
+    }
 
     if ($missing.Count -eq 0) {
-        Set-CheckRow $IconTools $ValTools "OK" "Все 6/6 компонентов готовы"
-        Set-StepBadge $StsStep0 "DONE" "Готово (6/6)"
+        if ($skipStreaming) {
+            Set-CheckRow $IconTools $ValTools "OK" "4/4 базовых (без Sunshine/Moonlight)"
+            Set-StepBadge $StsStep0 "DONE" "Готово (4/4)"
+            Write-Log "[OK] Базовые компоненты присутствуют (Sunshine/Moonlight отключены)."
+        } else {
+            Set-CheckRow $IconTools $ValTools "OK" "Все 6/6 компонентов готовы"
+            Set-StepBadge $StsStep0 "DONE" "Готово (6/6)"
+            Write-Log "[OK] Все 6 внешних компонентов присутствуют локально (офлайн-режим готов)."
+        }
         $ChkStep0.IsChecked = $false
-        Write-Log "[OK] Все 6 внешних компонентов присутствуют локально (офлайн-режим готов)."
     } else {
         Set-CheckRow $IconTools $ValTools "WARN" ("Не хватает: " + ($missing -join ", "))
         Set-StepBadge $StsStep0 "WAIT" "Нужна загрузка"
@@ -747,7 +762,7 @@ $Script:PipelineDone = 0
 $Script:CancelRequested = $false
 
 function Set-UiBusy([bool]$busy) {
-    $controls = @($BtnRunDiagnostics, $BtnEnableHyperV, $BtnCheckTools, $BtnRunStep0, $BtnRunStep1, $BtnRunStep2, $BtnRunStep3, $BtnRunStep4, $BtnRunAll, $BtnBrowseVhdDir)
+    $controls = @($BtnRunDiagnostics, $BtnEnableHyperV, $BtnCheckTools, $BtnRunStep0, $BtnRunStep1, $BtnRunStep2, $BtnRunStep3, $BtnRunStep4, $BtnRunAll, $BtnBrowseVhdDir, $ChkSkipStreaming)
     foreach ($c in $controls) { $c.IsEnabled = -not $busy }
     $BtnStop.IsEnabled = $busy
 }
@@ -764,10 +779,13 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
     $vramMB   = [uint64]$TxtVRAM.Text.Trim()
     # 250,000,000 units ~= 1000 MB slice (250,000 units per MB)
     $vramUnits = $vramMB * 250000
+    $skipStreaming = ($ChkSkipStreaming.IsChecked -eq $true)
+    $skipStreamFlag = if ($skipStreaming) { " -SkipStreaming" } else { "" }
+    $skipSunFlag    = if ($skipStreaming) { " -SkipSunshine" } else { " -SkipSunshine:`$false" }
 
     switch ($stepNum) {
         0 {
-            $args = if ($checkOnlyMode) { "-CheckOnly" } else { "" }
+            $args = ($(if ($checkOnlyMode) { "-CheckOnly" } else { "" }) + $skipStreamFlag).Trim()
             return @{
                 Num = 0; Title = $(if ($checkOnlyMode) { "Проверка утилит (00)" } else { "Загрузка утилит (00)" })
                 Script = Join-Path $PSScriptRoot "00-Download-Tools.ps1"
@@ -779,7 +797,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 1; Title = "Настройка сети и NAT (01)"
                 Script = Join-Path $PSScriptRoot "01-Setup-Network.ps1"
-                Args = ""
+                Args = $skipStreamFlag.Trim()
                 Badge = $StsStep1
             }
         }
@@ -787,7 +805,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 2; Title = "Подготовка драйверов GPU (02)"
                 Script = Join-Path $PSScriptRoot "02-Prepare-Drivers.ps1"
-                Args = ""
+                Args = $(if ($skipStreaming) { "-SkipSunshine" } else { "" })
                 Badge = $StsStep2
             }
         }
@@ -795,7 +813,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 3; Title = "Сборка базового VHDX (03)"
                 Script = Join-Path $PSScriptRoot "03-Build-GamingVM.ps1"
-                Args = "-VHDPath '$($baseVhd.Replace("'", "''"))' -ImageIndex $isoIdx -GuestIP '$($guestIp.Replace("'", "''"))'"
+                Args = "-VHDPath '$($baseVhd.Replace("'", "''"))' -ImageIndex $isoIdx -GuestIP '$($guestIp.Replace("'", "''"))'$(if ($skipStreaming) { ' -SkipSunshine' } else { '' })"
                 Badge = $StsStep3
             }
         }
@@ -803,7 +821,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 4; Title = "Создание VM '$vmName' (04)"
                 Script = Join-Path $PSScriptRoot "04-Configure-GPU-PV.ps1"
-                Args = "-MasterVHDPath '$($baseVhd.Replace("'", "''"))' -VMName '$($vmName.Replace("'", "''"))' -VHDPath '$($vmVhd.Replace("'", "''"))' -GuestIP '$($guestIp.Replace("'", "''"))' -CPUCount $cpuCnt -MemoryBytes $ramBytes -VRAMUnits $vramUnits"
+                Args = "-MasterVHDPath '$($baseVhd.Replace("'", "''"))' -VMName '$($vmName.Replace("'", "''"))' -VHDPath '$($vmVhd.Replace("'", "''"))' -GuestIP '$($guestIp.Replace("'", "''"))' -CPUCount $cpuCnt -MemoryBytes $ramBytes -VRAMUnits $vramUnits$skipSunFlag"
                 Badge = $StsStep4
             }
         }
@@ -1008,7 +1026,17 @@ $BtnStop.Add_Click({
     }
 })
 
-$window.Add_Loaded({ Invoke-Diagnostics })
+$Script:UiInitialized = $false
+$ChkSkipStreaming.Add_Checked({ if ($Script:UiInitialized) { Invoke-Diagnostics } })
+$ChkSkipStreaming.Add_Unchecked({ if ($Script:UiInitialized) { Invoke-Diagnostics } })
+
+$window.Add_Loaded({
+    if (Test-Path (Join-Path $RepoRoot "staging\guest_setup\no_sunshine.flag")) {
+        $ChkSkipStreaming.IsChecked = $true
+    }
+    $Script:UiInitialized = $true
+    Invoke-Diagnostics
+})
 $window.Add_Closing({
     $Script:PollTimer.Stop()
     if ($Script:Runner.IsActive -and -not $Script:Runner.HasExited) {

@@ -13,7 +13,9 @@ param(
     [string]$GatewayIP = "192.168.100.1",
     [int]$PrefixLength = 24,
     [string]$NatSubnet = "192.168.100.0/24",
-    [string]$NatName = "VM-Gaming-NAT"
+    [string]$NatName = "VM-Gaming-NAT",
+    [Alias("SkipSunshine")]
+    [switch]$SkipStreaming
 )
 
 $ErrorActionPreference = "Stop"
@@ -80,21 +82,25 @@ if (-not $existingNat) {
     Write-Host "[*] NetNat '$NatName' already exists." -ForegroundColor Yellow
 }
 
-# 5. Enable Host Routing / Firewall Access for Sunshine / Moonlight Ports
-Write-Host "[+] Verifying Windows Firewall rules for Moonlight/Sunshine streaming..." -ForegroundColor Cyan
-$ruleName = "HyperV-Gaming-Sunshine-Moonlight"
-$existingRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-if (-not $existingRule) {
-    # Sunshine uses TCP 47984, 47989, 47990, 48010 and UDP 47998-48010
-    New-NetFirewallRule -Name $ruleName -DisplayName "Hyper-V Sunshine / Moonlight Stream Ports" `
-        -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984, 47989, 47990, 48010 `
-        -Profile Any | Out-Null
-    New-NetFirewallRule -Name "$ruleName-UDP" -DisplayName "Hyper-V Sunshine / Moonlight Stream UDP" `
-        -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47998-48010 `
-        -Profile Any | Out-Null
-    Write-Host "[+] Firewall rules created." -ForegroundColor Green
+# 5. Enable Host Routing / Firewall Access for Sunshine / Moonlight Ports (unless skipped)
+if ($SkipStreaming) {
+    Write-Host "[*] Skipped Sunshine/Moonlight firewall rules (-SkipStreaming)." -ForegroundColor DarkGray
 } else {
-    Write-Host "[*] Firewall rules already configured." -ForegroundColor Yellow
+    Write-Host "[+] Verifying Windows Firewall rules for Moonlight/Sunshine streaming..." -ForegroundColor Cyan
+    $ruleName = "HyperV-Gaming-Sunshine-Moonlight"
+    $existingRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    if (-not $existingRule) {
+        # Sunshine uses TCP 47984, 47989, 47990, 48010 and UDP 47998-48010
+        New-NetFirewallRule -Name $ruleName -DisplayName "Hyper-V Sunshine / Moonlight Stream Ports" `
+            -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984, 47989, 47990, 48010 `
+            -Profile Any | Out-Null
+        New-NetFirewallRule -Name "$ruleName-UDP" -DisplayName "Hyper-V Sunshine / Moonlight Stream UDP" `
+            -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47998-48010 `
+            -Profile Any | Out-Null
+        Write-Host "[+] Firewall rules created." -ForegroundColor Green
+    } else {
+        Write-Host "[*] Firewall rules already configured." -ForegroundColor Yellow
+    }
 }
 
 Write-Host "=== Hyper-V Gaming Network Configured Successfully ===" -ForegroundColor Green
