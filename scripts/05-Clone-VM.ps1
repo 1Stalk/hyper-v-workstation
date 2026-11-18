@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Instantly provisions an additional Gaming VM using Differencing VHDX and GPU-PV with full hardware randomization.
 .DESCRIPTION

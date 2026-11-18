@@ -309,6 +309,7 @@ try {
 Write-Host "[+] Enabling Remote Desktop..."
 Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
 Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+Enable-NetFirewallRule -Name "RemoteDesktop-UserMode-In-TCP", "RemoteDesktop-UserMode-In-UDP" -ErrorAction SilentlyContinue
 
 # 8. Set High Performance Power Plan & Disable Sleep/Hibernation
 Write-Host "[+] Setting High Performance Power Plan & Disabling Sleep/Hibernation..."
@@ -386,6 +387,16 @@ Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection
 Get-Service "DiagTrack" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
 Get-Service "WerSvc" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
 Get-Service "SysMain" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
+
+# 12. Ensure Gamer AutoLogon (prevents Windows 11 OOBE defaultuser0 fallback hang)
+Write-Host "[+] Ensuring Gamer AutoLogon configuration..."
+$winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+if (Test-Path $winlogonPath) {
+    Set-ItemProperty -Path $winlogonPath -Name "AutoAdminLogon" -Value "1" -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $winlogonPath -Name "DefaultUserName" -Value "Gamer" -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $winlogonPath -Name "DefaultPassword" -Value "" -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $winlogonPath -Name "AutoLogonCount" -Value 9999999 -Type DWord -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "=== Guest Initialization Finished ===" -ForegroundColor Green
 Stop-Transcript

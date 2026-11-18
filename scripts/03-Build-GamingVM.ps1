@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated fast provisioning of Windows 11 Pro Gaming VM master disk using DISM.
 .DESCRIPTION
@@ -307,6 +307,8 @@ $unattendXml = @"
                 <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
                 <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
                 <ProtectYourPC>3</ProtectYourPC>
+                <SkipMachineOOBE>true</SkipMachineOOBE>
+                <SkipUserOOBE>true</SkipUserOOBE>
             </OOBE>
             <AutoLogon>
                 <Password>

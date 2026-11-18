@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Provisions and configures Gaming-VM1 with GPU-PV and full hardware randomization.
 .DESCRIPTION
@@ -218,7 +218,11 @@ try {
             if (-not (Test-Path $tcpKey)) { New-Item -Path $tcpKey -Force -ErrorAction SilentlyContinue | Out-Null }
             Set-ItemProperty -Path $tcpKey -Name "Hostname" -Value $VMName -Force -ErrorAction SilentlyContinue
             Set-ItemProperty -Path $tcpKey -Name "NV Hostname" -Value $VMName -Force -ErrorAction SilentlyContinue
-            Write-Host "    -> Configured unique ComputerName and Hostname: $VMName" -ForegroundColor Gray
+
+            $lsaKey = "HKLM:\VM1_SYSTEM\ControlSet001\Control\Lsa"
+            if (-not (Test-Path $lsaKey)) { New-Item -Path $lsaKey -Force -ErrorAction SilentlyContinue | Out-Null }
+            Set-ItemProperty -Path $lsaKey -Name "LimitBlankPasswordUse" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+            Write-Host "    -> Configured unique ComputerName and Hostname: $VMName (and LimitBlankPasswordUse = 0)" -ForegroundColor Gray
         } finally {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
