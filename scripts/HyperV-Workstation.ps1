@@ -1223,6 +1223,7 @@ function Show-VMSettingsDialog {
             <TextBlock Text="GPU-PV Видеопамять (NVIDIA GTX 1050 Ti):" FontWeight="SemiBold" Foreground="#e4e4e7"/>
             <ComboBox Name="CmbDlgVRAM">
                 <ComboBoxItem Content="0 MB (Без GPU адаптера)" Tag="0"/>
+                <ComboBoxItem Content="256 MB VRAM (62.5M единиц • 1/16 GPU)" Tag="256"/>
                 <ComboBoxItem Content="512 MB VRAM (125M единиц • 1/8 GPU)" Tag="512"/>
                 <ComboBoxItem Content="1024 MB VRAM (250M единиц • По умолчанию)" Tag="1024"/>
                 <ComboBoxItem Content="1536 MB VRAM (375M единиц • 3/8 GPU)" Tag="1536"/>

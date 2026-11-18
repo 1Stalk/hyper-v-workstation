@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Instantly provisions an additional Gaming VM using Differencing VHDX and GPU-PV with full hardware randomization.
 .DESCRIPTION
@@ -381,21 +381,25 @@ if ($gamingNic) {
 }
 
 # 9. Attach GPU Partition Adapter
-Write-Host "[+] Allocating GPU-PV Partition ($VRAMUnits units VRAM)..." -ForegroundColor Green
-Add-VMGpuPartitionAdapter -VMName $NewVMName
-Set-VMGpuPartitionAdapter -VMName $NewVMName `
-    -MinPartitionVRAM 1 `
-    -MaxPartitionVRAM $VRAMUnits `
-    -OptimalPartitionVRAM $VRAMUnits `
-    -MinPartitionCompute 1 `
-    -MaxPartitionCompute $VRAMUnits `
-    -OptimalPartitionCompute $VRAMUnits `
-    -MinPartitionDecode 1 `
-    -MaxPartitionDecode $VRAMUnits `
-    -OptimalPartitionDecode $VRAMUnits `
-    -MinPartitionEncode 1 `
-    -MaxPartitionEncode 18446744073709551615 `
-    -OptimalPartitionEncode 18446744073709551615
+if ($VRAMUnits -gt 0) {
+    Write-Host "[+] Allocating GPU-PV Partition ($VRAMUnits units VRAM)..." -ForegroundColor Green
+    Add-VMGpuPartitionAdapter -VMName $NewVMName
+    Set-VMGpuPartitionAdapter -VMName $NewVMName `
+        -MinPartitionVRAM 1 `
+        -MaxPartitionVRAM $VRAMUnits `
+        -OptimalPartitionVRAM $VRAMUnits `
+        -MinPartitionCompute 1 `
+        -MaxPartitionCompute $VRAMUnits `
+        -OptimalPartitionCompute $VRAMUnits `
+        -MinPartitionDecode 1 `
+        -MaxPartitionDecode $VRAMUnits `
+        -OptimalPartitionDecode $VRAMUnits `
+        -MinPartitionEncode 1 `
+        -MaxPartitionEncode 18446744073709551615 `
+        -OptimalPartitionEncode 18446744073709551615
+} else {
+    Write-Host "[*] GPU-PV Partition skipped (0 VRAM requested)." -ForegroundColor DarkGray
+}
 
 # 10. Register IP mapping in proxy-profiles.json
 try {

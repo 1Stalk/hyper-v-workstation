@@ -274,7 +274,7 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                 </StackPanel>
                                 <StackPanel Grid.Column="6">
                                     <TextBlock Text="VRAM (МБ):" FontSize="11" Foreground="#a1a1aa" Margin="0,0,0,2"/>
-                                    <TextBox Name="TxtVRAM" Text="1000"/>
+                                    <TextBox Name="TxtVRAM" Text="1024"/>
                                 </StackPanel>
                             </Grid>
 
@@ -777,8 +777,8 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
     $cpuCnt  = [int]$TxtCPU.Text.Trim()
     $ramBytes = ([int64]$TxtRAM.Text.Trim()) * 1GB
     $vramMB   = [uint64]$TxtVRAM.Text.Trim()
-    # 250,000,000 units ~= 1000 MB slice (250,000 units per MB)
-    $vramUnits = $vramMB * 250000
+    # 1,000,000,000 units = 4096 MB (250,000,000 units = 1024 MB), matching HyperV-Workstation.ps1
+    $vramUnits = if ($vramMB -gt 0) { [uint64][math]::Round(([double]$vramMB / 4096.0) * 1000000000.0) } else { [uint64]0 }
     $skipStreaming = ($ChkSkipStreaming.IsChecked -eq $true)
     $skipStreamFlag = if ($skipStreaming) { " -SkipStreaming" } else { "" }
     $skipSunFlag    = if ($skipStreaming) { " -SkipSunshine" } else { " -SkipSunshine:`$false" }

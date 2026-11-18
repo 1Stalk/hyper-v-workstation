@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated fast provisioning of Windows 11 Pro Gaming VM master disk using DISM.
 .DESCRIPTION

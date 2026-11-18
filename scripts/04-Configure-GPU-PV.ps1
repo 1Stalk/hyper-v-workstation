@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Provisions and configures Gaming-VM1 with GPU-PV and full hardware randomization.
 .DESCRIPTION
@@ -345,20 +345,24 @@ if ($gamingNic) {
 }
 
 # 9. Attach GPU Partition Adapter
-Write-Host "[+] Allocating GPU-PV Partition ($VRAMUnits units VRAM)..." -ForegroundColor Green
-Add-VMGpuPartitionAdapter -VMName $VMName
-Set-VMGpuPartitionAdapter -VMName $VMName `
-    -MinPartitionVRAM 1 `
-    -MaxPartitionVRAM $VRAMUnits `
-    -OptimalPartitionVRAM $VRAMUnits `
-    -MinPartitionCompute 1 `
-    -MaxPartitionCompute $VRAMUnits `
-    -OptimalPartitionCompute $VRAMUnits `
-    -MinPartitionDecode 1 `
-    -MaxPartitionDecode $VRAMUnits `
-    -OptimalPartitionDecode $VRAMUnits `
-    -MinPartitionEncode 1 `
-    -MaxPartitionEncode 18446744073709551615 `
-    -OptimalPartitionEncode 18446744073709551615
+if ($VRAMUnits -gt 0) {
+    Write-Host "[+] Allocating GPU-PV Partition ($VRAMUnits units VRAM)..." -ForegroundColor Green
+    Add-VMGpuPartitionAdapter -VMName $VMName
+    Set-VMGpuPartitionAdapter -VMName $VMName `
+        -MinPartitionVRAM 1 `
+        -MaxPartitionVRAM $VRAMUnits `
+        -OptimalPartitionVRAM $VRAMUnits `
+        -MinPartitionCompute 1 `
+        -MaxPartitionCompute $VRAMUnits `
+        -OptimalPartitionCompute $VRAMUnits `
+        -MinPartitionDecode 1 `
+        -MaxPartitionDecode $VRAMUnits `
+        -OptimalPartitionDecode $VRAMUnits `
+        -MinPartitionEncode 1 `
+        -MaxPartitionEncode 18446744073709551615 `
+        -OptimalPartitionEncode 18446744073709551615
+} else {
+    Write-Host "[*] GPU-PV Partition skipped (0 VRAM requested)." -ForegroundColor DarkGray
+}
 
 Write-Host "=== Successfully provisioned $VMName! ===" -ForegroundColor Green
