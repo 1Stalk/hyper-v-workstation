@@ -150,36 +150,97 @@ Write-Host "[+] Generating UEFI BCD boot records..." -ForegroundColor Green
 if ($LASTEXITCODE -ne 0) {
     throw "bcdboot failed with exit code $LASTEXITCODE"
 }
+# Prevent Windows from entering WinRE Startup Repair ("настройка сети / поиск решений") after TurnOff
+& bcdedit.exe /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy ignoreallfailures | Out-Null
+& bcdedit.exe /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled no | Out-Null
 Write-Host "[+] UEFI Boot records configured." -ForegroundColor Green
 
-# 7. Debloat Consumer AppX Packages Offline via DISM
-Write-Host "[+] Performing offline debloat of unwanted AppX packages..." -ForegroundColor Green
+# 7. Debloat Consumer AppX Packages, Capabilities & Recall Offline via DISM
+Write-Host "[+] Performing offline debloat (AppX, Capabilities, Recall) via DISM..." -ForegroundColor Green
 $packagesToRemove = @(
+    "Microsoft.Microsoft3DViewer",
+    "Microsoft.MixedReality.Portal",
     "Microsoft.BingNews",
+    "Microsoft.BingSearch",
     "Microsoft.BingWeather",
+    "Microsoft.WindowsCamera",
+    "Clipchamp.Clipchamp",
+    "Microsoft.WindowsAlarms",
+    "Microsoft.549981C3F5F10",
     "Microsoft.GetHelp",
-    "Microsoft.Getstarted",
-    "Microsoft.MicrosoftOfficeHub",
-    "Microsoft.MicrosoftSolitaireCollection",
-    "Microsoft.People",
-    "Microsoft.PowerAutomateDesktop",
-    "Microsoft.Todos",
+    "Microsoft.Windows.DevHome",
+    "MicrosoftCorporationII.MicrosoftFamily",
+    "microsoft.windowscommunicationsapps",
+    "Microsoft.SkypeApp",
+    "MSTeams",
     "Microsoft.WindowsFeedbackHub",
     "Microsoft.WindowsMaps",
-    "Microsoft.YourPhone",
+    "Microsoft.MicrosoftOfficeHub",
+    "Microsoft.OutlookForWindows",
+    "Microsoft.MSPaint",
+    "Microsoft.Paint",
+    "Microsoft.Windows.Photos",
+    "Microsoft.People",
+    "Microsoft.PowerAutomateDesktop",
+    "MicrosoftCorporationII.QuickAssist",
+    "Microsoft.MicrosoftSolitaireCollection",
+    "Microsoft.GamingApp",
+    "Microsoft.XboxApp",
+    "Microsoft.XboxIdentityProvider",
+    "Microsoft.XboxGameOverlay",
+    "Microsoft.Xbox.TCUI",
+    "Microsoft.XboxGamingOverlay",
+    "Microsoft.WindowsStore",
+    "Microsoft.StorePurchaseApp",
+    "Microsoft.ZuneMusic",
     "Microsoft.ZuneVideo",
-    "Clipchamp.Clipchamp"
+    "Microsoft.WindowsSoundRecorder",
+    "Microsoft.MicrosoftStickyNotes",
+    "Microsoft.Getstarted",
+    "Microsoft.Todos",
+    "Microsoft.YourPhone",
+    "Microsoft.Copilot",
+    "Microsoft.Windows.Ai.Copilot.Provider",
+    "Microsoft.OneDriveSync",
+    "Microsoft.Office.OneNote",
+    "MicrosoftWindows.Client.WebExperience"
 )
 
-foreach ($pkg in $packagesToRemove) {
-    Write-Host "    -> Checking package: $pkg" -ForegroundColor Gray
-    $installed = & dism.exe /Image:"${winLetter}:\" /Get-ProvisionedAppxPackages | Select-String -Pattern $pkg
-    if ($installed) {
-        $fullPkgName = ($installed -split "PackageName : ")[1].Trim()
+$allProvisioned = & dism.exe /Image:"${winLetter}:\" /Get-ProvisionedAppxPackages | Select-String -Pattern "PackageName : " | ForEach-Object { ($_ -split "PackageName : ")[1].Trim() }
+foreach ($fullPkgName in $allProvisioned) {
+    $matched = $false
+    foreach ($prefix in $packagesToRemove) {
+        if ($fullPkgName -like "${prefix}_*" -or $fullPkgName -eq $prefix) {
+            $matched = $true
+            break
+        }
+    }
+    if ($matched) {
         Write-Host "    -> Removing provisioned package: $fullPkgName..." -ForegroundColor Yellow
         & dism.exe /Image:"${winLetter}:\" /Remove-ProvisionedAppxPackage /PackageName:"$fullPkgName" | Out-Null
     }
 }
+
+$capabilitiesToRemove = @(
+    "Microsoft.Windows.PowerShell.ISE",
+    "App.Support.QuickAssist",
+    "App.StepsRecorder",
+    "Microsoft.Windows.WordPad",
+    "Microsoft.Windows.MSPaint"
+)
+$allCaps = & dism.exe /Image:"${winLetter}:\" /Get-Capabilities | Select-String -Pattern "Capability Identity : " | ForEach-Object { ($_ -split "Capability Identity : ")[1].Trim() }
+foreach ($capName in $allCaps) {
+    foreach ($prefix in $capabilitiesToRemove) {
+        if ($capName -like "${prefix}*") {
+            Write-Host "    -> Removing capability: $capName..." -ForegroundColor Yellow
+            & dism.exe /Image:"${winLetter}:\" /Remove-Capability /CapabilityName:"$capName" | Out-Null
+            break
+        }
+    }
+}
+
+Write-Host "    -> Disabling Windows Recall feature offline..." -ForegroundColor Yellow
+& dism.exe /Image:"${winLetter}:\" /Disable-Feature /FeatureName:Recall /Remove /NoRestart 2>&1 | Out-Null
 
 # 8. Apply Winhance and UI Tweaks to Offline Registry
 Write-Host "[+] Applying offline registry tweaks (Winhance optimizations)..." -ForegroundColor Green
@@ -204,10 +265,11 @@ try {
     if (-not (Test-Path $oobeRegKey)) { New-Item -Path $oobeRegKey -Force | Out-Null }
     Set-ItemProperty -Path $oobeRegKey -Name "BypassNRO" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
 
-    # C. Enable Remote Desktop
+    # C. Enable Remote Desktop & disable RDP WDDM driver (fixes GPU-PV/VDD session disconnect 17)
     $tsKey = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
     if (-not (Test-Path $tsKey)) { New-Item -Path $tsKey -Force | Out-Null }
     Set-ItemProperty -Path $tsKey -Name "fDenyTSConnections" -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $tsKey -Name "fEnableWddmDriver" -Value 0 -Type DWord -Force
 
     # D. Auto Admin Logon for Gamer
     $winlogonKey = "HKLM:\Offline_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
@@ -227,6 +289,64 @@ try {
     $clsidKey = "HKLM:\Offline_DEFAULT\Software\Classes\CLSID\{86caaa31-5b10-4b0d-8860-e3430144d436}\InprocServer32"
     if (-not (Test-Path $clsidKey)) { New-Item -Path $clsidKey -Force | Out-Null }
     Set-ItemProperty -Path $clsidKey -Name "(default)" -Value "" -Force -ErrorAction SilentlyContinue
+
+    # F. Disable Copilot, Recall, Widgets, OneDrive, Bing Search, ContentDelivery Ads, GameDVR
+    $copilotSys = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot"
+    if (-not (Test-Path $copilotSys)) { New-Item -Path $copilotSys -Force | Out-Null }
+    Set-ItemProperty -Path $copilotSys -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Force
+
+    $copilotUsr = "HKLM:\Offline_DEFAULT\Software\Policies\Microsoft\Windows\WindowsCopilot"
+    if (-not (Test-Path $copilotUsr)) { New-Item -Path $copilotUsr -Force | Out-Null }
+    Set-ItemProperty -Path $copilotUsr -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Force
+
+    $winAiKey = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows\WindowsAI"
+    if (-not (Test-Path $winAiKey)) { New-Item -Path $winAiKey -Force | Out-Null }
+    Set-ItemProperty -Path $winAiKey -Name "DisableAIDataAnalysis" -Value 1 -Type DWord -Force
+
+    $dshKey = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Dsh"
+    if (-not (Test-Path $dshKey)) { New-Item -Path $dshKey -Force | Out-Null }
+    Set-ItemProperty -Path $dshKey -Name "AllowNewsAndInterests" -Value 0 -Type DWord -Force
+
+    $oneDrivePol = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\OneDrive"
+    if (-not (Test-Path $oneDrivePol)) { New-Item -Path $oneDrivePol -Force | Out-Null }
+    Set-ItemProperty -Path $oneDrivePol -Name "DisableFileSyncNGSC" -Value 1 -Type DWord -Force
+    Set-ItemProperty -Path $oneDrivePol -Name "KFMBlockOptIn" -Value 1 -Type DWord -Force
+    Remove-ItemProperty -Path "HKLM:\Offline_DEFAULT\Software\Microsoft\Windows\CurrentVersion\Run" -Name "OneDriveSetup" -ErrorAction SilentlyContinue
+
+    $edgeUpdatePol = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\EdgeUpdate"
+    if (-not (Test-Path $edgeUpdatePol)) { New-Item -Path $edgeUpdatePol -Force | Out-Null }
+    Set-ItemProperty -Path $edgeUpdatePol -Name "CreateDesktopShortcutDefault" -Value 0 -Type DWord -Force
+
+    $winSearchPol = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+    if (-not (Test-Path $winSearchPol)) { New-Item -Path $winSearchPol -Force | Out-Null }
+    Set-ItemProperty -Path $winSearchPol -Name "EnableDynamicContentInWSB" -Value 0 -Type DWord -Force
+
+    $expPol = "HKLM:\Offline_DEFAULT\Software\Policies\Microsoft\Windows\Explorer"
+    if (-not (Test-Path $expPol)) { New-Item -Path $expPol -Force | Out-Null }
+    Set-ItemProperty -Path $expPol -Name "DisableSearchBoxSuggestions" -Value 1 -Type DWord -Force
+
+    $searchUsr = "HKLM:\Offline_DEFAULT\Software\Microsoft\Windows\CurrentVersion\Search"
+    if (-not (Test-Path $searchUsr)) { New-Item -Path $searchUsr -Force | Out-Null }
+    Set-ItemProperty -Path $searchUsr -Name "BingSearchEnabled" -Value 0 -Type DWord -Force
+    Set-ItemProperty -Path $searchUsr -Name "SearchboxTaskbarMode" -Value 0 -Type DWord -Force
+
+    $cdmKey = "HKLM:\Offline_DEFAULT\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+    if (-not (Test-Path $cdmKey)) { New-Item -Path $cdmKey -Force | Out-Null }
+    foreach ($cdmVal in @("ContentDeliveryAllowed","OemPreInstalledAppsEnabled","PreInstalledAppsEnabled","PreInstalledAppsEverEnabled","SilentInstalledAppsEnabled","SubscribedContent-338388Enabled","SubscribedContent-338389Enabled","SubscribedContent-353698Enabled","SystemPaneSuggestionsEnabled")) {
+        Set-ItemProperty -Path $cdmKey -Name $cdmVal -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    }
+
+    Set-ItemProperty -Path $advKey -Name "TaskbarDa" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $advKey -Name "ShowTaskViewButton" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $advKey -Name "TaskbarMn" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $advKey -Name "ShowCopilotButton" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+
+    $gameDvrPol = "HKLM:\Offline_SOFTWARE\Policies\Microsoft\Windows\GameDVR"
+    if (-not (Test-Path $gameDvrPol)) { New-Item -Path $gameDvrPol -Force | Out-Null }
+    Set-ItemProperty -Path $gameDvrPol -Name "AllowGameDVR" -Value 0 -Type DWord -Force
+    $gameCfg = "HKLM:\Offline_DEFAULT\System\GameConfigStore"
+    if (-not (Test-Path $gameCfg)) { New-Item -Path $gameCfg -Force | Out-Null }
+    Set-ItemProperty -Path $gameCfg -Name "GameDVR_Enabled" -Value 0 -Type DWord -Force
 
 } finally {
     [GC]::Collect()

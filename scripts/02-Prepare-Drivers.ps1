@@ -308,6 +308,8 @@ try {
 # 7. Enable Remote Desktop
 Write-Host "[+] Enabling Remote Desktop..."
 Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Force -ErrorAction SilentlyContinue | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name "fEnableWddmDriver" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
 Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
 Enable-NetFirewallRule -Name "RemoteDesktop-UserMode-In-TCP", "RemoteDesktop-UserMode-In-UDP" -ErrorAction SilentlyContinue
 
@@ -387,6 +389,59 @@ Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection
 Get-Service "DiagTrack" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
 Get-Service "WerSvc" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
 Get-Service "SysMain" -ErrorAction SilentlyContinue | Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
+
+# 11b. Online Debloat (Edge, OneDrive, remaining Copilot/Store/Widgets) - runs once
+if (-not (Test-Path "C:\Setup\debloat_done.flag")) {
+    Write-Host "[+] Removing Microsoft Edge, OneDrive, and leftover bloat..."
+    foreach ($proc in @("msedge", "MicrosoftEdgeUpdate", "OneDrive", "Widgets", "WidgetService")) {
+        Get-Process -Name $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
+    # Uninstall Chromium Edge (preserving EdgeWebView)
+    $edgeSetup = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\*\Installer\setup.exe", "${env:ProgramFiles}\Microsoft\Edge\Application\*\Installer\setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($edgeSetup) {
+        Start-Process -FilePath $edgeSetup.FullName -ArgumentList "--uninstall --system-level --verbose-logging --force-uninstall" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    }
+    foreach ($edgeDir in @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge",
+        "${env:ProgramFiles(x86)}\Microsoft\EdgeCore",
+        "${env:ProgramFiles(x86)}\Microsoft\EdgeUpdate",
+        "${env:ProgramFiles}\Microsoft\Edge",
+        "${env:ProgramFiles}\Microsoft\EdgeUpdate"
+    )) {
+        if (Test-Path $edgeDir) {
+            Remove-Item -Path $edgeDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Get-ScheduledTask -TaskName "*MicrosoftEdge*" -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -Path "C:\Users\Public\Desktop\Microsoft Edge.lnk", "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk" -Force -ErrorAction SilentlyContinue
+
+    # Uninstall OneDrive
+    foreach ($odSetup in @("$env:SystemRoot\System32\OneDriveSetup.exe", "$env:SystemRoot\SysWOW64\OneDriveSetup.exe")) {
+        if (Test-Path $odSetup) {
+            Start-Process -FilePath $odSetup -ArgumentList "/uninstall" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+            Remove-Item -Path $odSetup -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($odDir in @("${env:ProgramFiles}\Microsoft OneDrive", "${env:ProgramFiles(x86)}\Microsoft OneDrive", "$env:ProgramData\Microsoft OneDrive")) {
+        if (Test-Path $odDir) {
+            Remove-Item -Path $odDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Get-ScheduledTask -TaskName "*OneDrive*" -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -Path "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\OneDrive.lnk" -Force -ErrorAction SilentlyContinue
+
+    # Clean up any remaining Copilot / Store / Bing / OneDriveSync / Xbox AppX packages
+    $leftoverPatterns = @("*Copilot*", "*WindowsStore*", "*StorePurchaseApp*", "*BingNews*", "*BingSearch*", "*BingWeather*", "*OneDriveSync*", "*Xbox*", "*GamingApp*", "*Clipchamp*", "*DevHome*", "*OutlookForWindows*", "*MSTeams*", "*YourPhone*")
+    Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
+        $name = $_.Name
+        $leftoverPatterns | Where-Object { $name -like $_ }
+    } | ForEach-Object {
+        Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue | Out-Null
+    }
+
+    Set-Content -Path "C:\Setup\debloat_done.flag" -Value "1" -Encoding ASCII
+}
 
 # 12. Ensure Gamer AutoLogon (prevents Windows 11 OOBE defaultuser0 fallback hang)
 Write-Host "[+] Ensuring Gamer AutoLogon configuration..."
