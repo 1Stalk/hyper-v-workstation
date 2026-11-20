@@ -22,8 +22,8 @@ public partial class MainWindow : FluentWindow
         _viewModel.ConsoleVm.ToastRequested += ShowToast;
         _viewModel.SetupVm.ToastRequested += ShowToast;
 
-        ConsoleViewControl.Configure(_viewModel.Services, this);
-        SetupViewControl.Configure(this);
+        ConsoleViewControl.Configure(_viewModel.ConsoleVm, _viewModel.Services, this);
+        SetupViewControl.Configure(_viewModel.SetupVm, this);
 
         Loaded += OnLoaded;
     }

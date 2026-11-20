@@ -15,11 +15,10 @@ public partial class SetupWizardView : UserControl
         InitializeComponent();
     }
 
-    public void Configure(Window ownerWindow)
+    public void Configure(SetupWizardViewModel vm, Window ownerWindow)
     {
         _ownerWindow = ownerWindow;
-
-        if (DataContext is not SetupWizardViewModel vm) return;
+        DataContext = vm;
 
         vm.ConfirmYesNo = (msg, title) =>
             MessageBox.Show(_ownerWindow, msg, title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;

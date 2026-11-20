@@ -19,12 +19,11 @@ public partial class VmConsoleView : UserControl
         InitializeComponent();
     }
 
-    public void Configure(AppServices services, Window ownerWindow)
+    public void Configure(VmConsoleViewModel vm, AppServices services, Window ownerWindow)
     {
         _services = services;
         _ownerWindow = ownerWindow;
-
-        if (DataContext is not VmConsoleViewModel vm) return;
+        DataContext = vm;
 
         vm.ConfirmAction = (message, title) =>
             MessageBox.Show(_ownerWindow, message, title ?? "Подтверждение", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
