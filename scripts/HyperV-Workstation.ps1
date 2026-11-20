@@ -2063,7 +2063,12 @@ function Show-ProxyListDialog {
                 $newProxy = Show-AddProxyDialog
                 if ($newProxy) {
                     $cfg = Get-ProxyConfig
-                    $newId = "proxy-" + ($cfg.profiles.Count + 1)
+                    $existingIds = @($cfg.profiles | ForEach-Object { $_.id })
+                    $nextIdx = $cfg.profiles.Count + 1
+                    do {
+                        $newId = "proxy-$nextIdx"
+                        $nextIdx++
+                    } while ($newId -in $existingIds)
                     $newProf = [PSCustomObject]@{
                         id = $newId
                         name = $newProxy.name
@@ -2436,7 +2441,12 @@ $BtnAddProxy.Add_Click({
         if (-not $newProxy) { return }
 
         $cfg = Get-ProxyConfig
-        $newId = "proxy-" + ($cfg.profiles.Count + 1)
+        $existingIds = @($cfg.profiles | ForEach-Object { $_.id })
+        $nextIdx = $cfg.profiles.Count + 1
+        do {
+            $newId = "proxy-$nextIdx"
+            $nextIdx++
+        } while ($newId -in $existingIds)
         $newProf = [PSCustomObject]@{
             id = $newId
             name = $newProxy.name

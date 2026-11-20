@@ -35,11 +35,36 @@ function Ensure-Directories {
     if (-not (Test-Path $Script:SingBoxDir)) { New-Item -ItemType Directory -Path $Script:SingBoxDir -Force | Out-Null }
 }
 
+function Repair-DuplicateProxyProfileIds($configObj) {
+    if (-not $configObj -or -not $configObj.profiles) { return $false }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $changed = $false
+    foreach ($p in $configObj.profiles) {
+        if (-not $p) { continue }
+        $id = [string]$p.id
+        if ([string]::IsNullOrWhiteSpace($id) -or -not $seen.Add($id)) {
+            $nextIdx = 1
+            do {
+                $candidate = "proxy-$nextIdx"
+                $nextIdx++
+            } while ($seen.Contains($candidate))
+            $p.id = $candidate
+            [void]$seen.Add($candidate)
+            $changed = $true
+        }
+    }
+    return $changed
+}
+
 function Get-ProxyConfig {
     Ensure-Directories
     if (Test-Path $Script:ProfilesFile) {
         try {
-            return Get-Content $Script:ProfilesFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $parsed = Get-Content $Script:ProfilesFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($parsed -and (Repair-DuplicateProxyProfileIds $parsed)) {
+                Save-ProxyConfig $parsed
+            }
+            return $parsed
         } catch {
             Write-Warning "Failed to parse $Script:ProfilesFile : $_"
         }
@@ -159,11 +184,25 @@ function Build-SingBoxConfig {
     $dnsServers += [PSCustomObject]@{
         type = "udp"
         tag = "dns-direct"
-        server = "1.1.1.1"
+        server = "9.9.9.9"
     }
+
+    # Pre-fetch live NAT IPs from Hyper-V once (avoids wrong sequential IP guesses for BM1..BM6 / renamed VMs)
+    $liveVmIpMap = @{}
+    try {
+        foreach ($hvm in @(Get-VM -ErrorAction SilentlyContinue)) {
+            $liveNat = @($hvm.NetworkAdapters.IPAddresses | Where-Object { $_ -like "192.168.100.*" }) | Select-Object -First 1
+            if ($liveNat) {
+                $liveVmIpMap[$hvm.Name] = [string]$liveNat
+            }
+        }
+    } catch {}
 
     # Check each VM assignment
     $hasAnyProxiedVM = $false
+    $routeIdx = 0
+    $cfgModified = $false
+    $seenRouteIps = @{}
     if ($cfg.assignments) {
         foreach ($prop in $cfg.assignments.PSObject.Properties) {
             $vmName = $prop.Name
@@ -172,8 +211,11 @@ function Build-SingBoxConfig {
                 $profile = $cfg.profiles | Where-Object { $_.id -eq $assign.profileId } | Select-Object -First 1
                 if ($profile) {
                     $hasAnyProxiedVM = $true
-                    $outboundTag = "socks_$vmName"
-                    $dnsTag = "dns_$vmName"
+                    $routeIdx++
+                    $safeSlug = ($vmName -replace '[^a-zA-Z0-9_-]', '_')
+                    if ([string]::IsNullOrWhiteSpace($safeSlug)) { $safeSlug = "vm" }
+                    $outboundTag = "socks_${routeIdx}_${safeSlug}"
+                    $dnsTag = "dns_${routeIdx}_${safeSlug}"
                     
                     # Outbound SOCKS5 definition
                     $socksOutbound = [PSCustomObject]@{
@@ -193,25 +235,45 @@ function Build-SingBoxConfig {
                     $dnsServers += [PSCustomObject]@{
                         type = "https"
                         tag = $dnsTag
-                        server = "1.1.1.1"
+                        server = "9.9.9.9"
                         server_port = 443
                         path = "/dns-query"
                         detour = $outboundTag
                         tls = [PSCustomObject]@{
                             enabled = $true
-                            server_name = "cloudflare-dns.com"
+                            server_name = "dns.quad9.net"
                         }
                     }
 
-                    # VM IP
+                    # Resolve accurate VM IP: 1) Live Hyper-V NAT IP, 2) Stored assign.ip, 3) VMIPMap, 4) Trailing number (<prefix><N> -> 192.168.100.(10+N))
                     $vmIp = $null
-                    if ($assign.ip) {
-                        $vmIp = $assign.ip
+                    if ($liveVmIpMap.ContainsKey($vmName)) {
+                        $vmIp = $liveVmIpMap[$vmName]
+                    } elseif ($assign.PSObject.Properties['ip'] -and $assign.ip -match '^\d+\.\d+\.\d+\.\d+$') {
+                        $vmIp = [string]$assign.ip
                     } elseif ($Script:VMIPMap -and $Script:VMIPMap.ContainsKey($vmName)) {
                         $vmIp = $Script:VMIPMap[$vmName]
+                    } elseif ($vmName -match '(\d+)$') {
+                        $vmIp = "192.168.100.$(10 + [int]$Matches[1])"
                     } else {
-                        $vmIp = "192.168.100." + ($activeRules.Count + 11)
+                        $cand = 11
+                        while ($seenRouteIps.ContainsKey("192.168.100.$cand") -and $cand -lt 254) { $cand++ }
+                        $vmIp = "192.168.100.$cand"
                     }
+
+                    # Backfill accurate IP into proxy-profiles.json so future offline builds stay consistent
+                    if (-not ($assign.PSObject.Properties['ip']) -or $assign.ip -ne $vmIp) {
+                        $assign | Add-Member -MemberType NoteProperty -Name "ip" -Value $vmIp -Force
+                        $cfgModified = $true
+                    }
+
+                    if ($seenRouteIps.ContainsKey($vmIp)) {
+                        Write-Warning "IP collision detected in sing-box routing: $vmName and $($seenRouteIps[$vmIp]) both use $vmIp!"
+                    } else {
+                        $seenRouteIps[$vmIp] = $vmName
+                    }
+
+                    Write-Host "[*] Route: $vmName ($vmIp) -> $($profile.name) ($($profile.server):$($profile.port)) [id=$($profile.id)]" -ForegroundColor Cyan
 
                     # DNS Rule: queries originating from this VM use its dedicated DoH-over-SOCKS5 endpoint
                     $dnsRules += [PSCustomObject]@{
@@ -227,6 +289,10 @@ function Build-SingBoxConfig {
                 }
             }
         }
+    }
+
+    if ($cfgModified) {
+        Save-ProxyConfig $cfg
     }
 
     # Route Rules assembly
@@ -281,7 +347,7 @@ function Build-SingBoxConfig {
     }
 
     $json = $singBoxObj | ConvertTo-Json -Depth 8
-    [System.IO.File]::WriteAllText($Script:SingBoxCfg, $json, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText($Script:SingBoxCfg, $json, [System.Text.UTF8Encoding]::new($false))
     return $hasAnyProxiedVM
 }
 
@@ -315,62 +381,158 @@ function Start-ProxyEngine {
         throw "Sing-box executable not found at '$Script:SingBoxExe'! Run 'scripts\00-Download-Tools.ps1' or place sing-box.exe in '$Script:SingBoxDir'."
     }
 
-    # Validate configuration syntax
-    & $Script:SingBoxExe check -c $Script:SingBoxCfg 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Sing-box config validation failed! Check $Script:SingBoxCfg"
+    # Validate configuration syntax (safely handle native stderr under ErrorActionPreference=Stop)
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $checkOut = & $Script:SingBoxExe check -c $Script:SingBoxCfg 2>&1
+        $checkCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($checkCode -ne 0) {
+        throw "Sing-box config validation failed! Check $Script:SingBoxCfg : $($checkOut -join ' ')"
     }
 
-    # Ensure background system task exists and runs elevated under SYSTEM
     $taskName = "SingBox-Proxy-Engine"
-    $action = New-ScheduledTaskAction -Execute $Script:SingBoxExe -Argument "run -c `"$Script:SingBoxCfg`""
-    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -Priority 3
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 
-    # Stop any existing running instance
+    # 1. Fully stop any existing scheduled task and sing-box process BEFORE re-registering/starting
+    $oldPids = @(Get-Process sing-box -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Get-Process sing-box -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
+    if (Get-Process sing-box -ErrorAction SilentlyContinue) {
+        $prevEap2 = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & taskkill.exe /F /IM sing-box.exe /T 2>&1 | Out-Null
+        } catch {} finally {
+            $ErrorActionPreference = $prevEap2
+        }
+    }
+
+    # Wait until sing-box process is completely terminated and Task Scheduler transitions out of Running
+    $stopDeadline = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $stopDeadline) {
+        $alive = Get-Process sing-box -ErrorAction SilentlyContinue
+        $taskState = (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State
+        if (-not $alive -and $taskState -ne 'Running') {
+            break
+        }
+        if ($alive) {
+            $alive | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    # Small cooldown for Wintun adapter handle release
+    Start-Sleep -Milliseconds 350
+
+    # 2. Register elevated SYSTEM task (we already stopped any prior sing-box process above)
+    $action = New-ScheduledTaskAction -Execute $Script:SingBoxExe -Argument "run -c `"$Script:SingBoxCfg`""
+    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -Priority 3 -MultipleInstances Parallel
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 
     Write-Host "[+] Starting Sing-box Transparent Routing Engine via System Task..." -ForegroundColor Green
     Start-ScheduledTask -TaskName $taskName
-    Start-Sleep -Seconds 2
 
-    $checkProc = Get-Process sing-box -ErrorAction SilentlyContinue
-    if (-not $checkProc) {
-        Write-Warning "Sing-box process exited unexpectedly. Check $Script:SingBoxLog"
+    # 3. Wait for a fresh sing-box process (new PID) to come online
+    $newProc = $null
+    $startDeadline = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $startDeadline) {
+        $procs = @(Get-Process sing-box -ErrorAction SilentlyContinue)
+        $fresh = $procs | Where-Object { $_.Id -notin $oldPids } | Select-Object -First 1
+        if ($fresh) {
+            $newProc = $fresh
+            break
+        }
+        Start-Sleep -Milliseconds 200
     }
+
+    # Verify it stays alive briefly (didn't crash immediately on TUN bind)
+    Start-Sleep -Milliseconds 500
+    $checkProc = Get-Process sing-box -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $checkProc) {
+        $logTail = if (Test-Path $Script:SingBoxLog) { (Get-Content $Script:SingBoxLog -Tail 5 -ErrorAction SilentlyContinue) -join " | " } else { "" }
+        throw "Sing-box process exited unexpectedly. Check $Script:SingBoxLog ($logTail)"
+    }
+    Write-Host "[+] Sing-box active (PID: $($checkProc.Id))." -ForegroundColor Green
 }
 
 function Stop-ProxyEngine {
     Write-Host "[*] Stopping Sing-box Transparent Routing Engine..." -ForegroundColor Yellow
     Stop-ScheduledTask -TaskName "SingBox-Proxy-Engine" -ErrorAction SilentlyContinue
     Get-Process sing-box -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
+    if (Get-Process sing-box -ErrorAction SilentlyContinue) {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & taskkill.exe /F /IM sing-box.exe /T 2>&1 | Out-Null
+        } catch {} finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(4)
+    while ((Get-Date) -lt $deadline) {
+        $alive = Get-Process sing-box -ErrorAction SilentlyContinue
+        $taskState = (Get-ScheduledTask -TaskName "SingBox-Proxy-Engine" -ErrorAction SilentlyContinue).State
+        if (-not $alive -and $taskState -ne 'Running') { break }
+        Start-Sleep -Milliseconds 150
+    }
 }
 
 function Set-VMProxyRouting {
     param(
         [Parameter(Mandatory=$true)][string]$VMName,
         [Parameter(Mandatory=$true)][bool]$Enabled,
-        [string]$ProfileId
+        [string]$ProfileId,
+        [string]$VMIP
     )
 
     $cfg = Get-ProxyConfig
     if (-not $cfg.assignments) {
-        $cfg | Add-Member -MemberType NoteProperty -Name "assignments" -Value ([PSCustomObject]@{})
+        $cfg | Add-Member -MemberType NoteProperty -Name "assignments" -Value ([PSCustomObject]@{}) -Force
     }
 
-    $currentAssign = $cfg.assignments.$VMName
+    # Find existing assignment case-insensitively to prevent duplicate VM keys
+    $existingKey = $null
+    foreach ($prop in $cfg.assignments.PSObject.Properties) {
+        if ($prop.Name -ieq $VMName) {
+            $existingKey = $prop.Name
+            break
+        }
+    }
+
+    $targetKey = if ($existingKey) { $existingKey } else { $VMName }
+    $currentAssign = $cfg.assignments.$targetKey
     if (-not $currentAssign) {
-        $currentAssign = [PSCustomObject]@{ enabled = $false; profileId = $null }
-        $cfg.assignments | Add-Member -MemberType NoteProperty -Name $VMName -Value $currentAssign
+        $currentAssign = [PSCustomObject]@{ enabled = $false; profileId = $null; ip = $null }
+        $cfg.assignments | Add-Member -MemberType NoteProperty -Name $targetKey -Value $currentAssign -Force
     }
 
-    $currentAssign.enabled = $Enabled
+    $currentAssign | Add-Member -MemberType NoteProperty -Name "enabled" -Value $Enabled -Force
     if ($ProfileId) {
-        $currentAssign.profileId = $ProfileId
+        $currentAssign | Add-Member -MemberType NoteProperty -Name "profileId" -Value $ProfileId -Force
+    }
+
+    # Ensure VM IP is always persisted so Build-SingBoxConfig never guesses the wrong IP
+    $resolvedIp = $VMIP
+    if ([string]::IsNullOrWhiteSpace($resolvedIp) -and $currentAssign.PSObject.Properties['ip']) {
+        $resolvedIp = [string]$currentAssign.ip
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedIp)) {
+        try {
+            $liveVm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+            if ($liveVm) {
+                $liveNat = $liveVm.NetworkAdapters.IPAddresses | Where-Object { $_ -like "192.168.100.*" } | Select-Object -First 1
+                if ($liveNat) { $resolvedIp = [string]$liveNat }
+            }
+        } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedIp) -and $Script:VMIPMap -and $Script:VMIPMap.ContainsKey($VMName)) {
+        $resolvedIp = $Script:VMIPMap[$VMName]
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedIp)) {
+        $currentAssign | Add-Member -MemberType NoteProperty -Name "ip" -Value $resolvedIp -Force
     }
 
     Save-ProxyConfig $cfg
@@ -434,7 +596,7 @@ function Set-VMProxyRouting {
                             if (-not $gw) {
                                 route add 0.0.0.0 mask 0.0.0.0 192.168.100.1 metric 1 -p | Out-Null
                             }
-                            Set-DnsClientServerAddress -InterfaceIndex $gamingNic.ifIndex -ServerAddresses @("1.1.1.1", "8.8.8.8") -ErrorAction SilentlyContinue
+                            Set-DnsClientServerAddress -InterfaceIndex $gamingNic.ifIndex -ServerAddresses @("9.9.9.9", "149.112.112.112") -ErrorAction SilentlyContinue
                             Clear-DnsClientCache
                         }
                     } else {
@@ -477,7 +639,7 @@ function Get-VMProxyState {
         VMName = $VMName
         Enabled = if ($assign) { [bool]$assign.enabled } else { $false }
         ProfileId = if ($assign) { $assign.profileId } else { $null }
-        ProfileName = "Без прокси (Прямое подключение)"
+        ProfileName = "Direct (No Proxy)"
         Server = $null
         Port = 0
         Country = $null
@@ -665,7 +827,7 @@ function Set-VMHardwareConfig {
 
     if ($needsStop -and $vm.State -ne 'Off') {
         if (-not $ForceStop) {
-            throw "Виртуальная машина '$VMName' должна быть выключена для изменения аппаратной конфигурации (CPU, RAM, GPU-PV)."
+            throw "Virtual machine '$VMName' must be turned off to modify hardware configuration (CPU, RAM, GPU-PV)."
         }
         Write-Host "[*] Stopping VM '$VMName' for hardware reconfiguration..." -ForegroundColor Yellow
         Stop-VM -Name $VMName -TurnOff -Force -ErrorAction Stop
@@ -675,7 +837,7 @@ function Set-VMHardwareConfig {
             $timeout--
         }
         if ((Get-VM -Name $VMName).State -ne 'Off') {
-            throw "Не удалось остановить виртуальную машину '$VMName'."
+            throw "Failed to stop virtual machine '$VMName'."
         }
     }
 
@@ -683,7 +845,7 @@ function Set-VMHardwareConfig {
     if ($CPUCount -gt 0 -and $CPUCount -ne $vm.ProcessorCount) {
         $maxCores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
         if ($CPUCount -lt 1 -or $CPUCount -gt $maxCores) {
-            throw "Количество ядер CPU ($CPUCount) должно быть в диапазоне от 1 до $maxCores."
+            throw "CPU core count ($CPUCount) must be between 1 and $maxCores."
         }
         Write-Host "[+] Setting vCPU count for ${VMName}: $CPUCount cores..." -ForegroundColor Green
         Set-VMProcessor -VMName $VMName -Count $CPUCount -ErrorAction Stop
@@ -692,11 +854,11 @@ function Set-VMHardwareConfig {
     # 2. RAM
     if ($RAMBytes -gt 0 -and $RAMBytes -ne $vm.MemoryStartup) {
         if ($RAMBytes -lt 512MB) {
-            throw "Объем оперативной памяти должен быть не менее 512 МБ."
+            throw "RAM size must be at least 512 MB."
         }
         $maxRam = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
         if ($RAMBytes -gt $maxRam) {
-            throw "Объем оперативной памяти ($([math]::Round($RAMBytes / 1GB, 1)) ГБ) превышает объем физической памяти хоста ($([math]::Round($maxRam / 1GB, 1)) ГБ)."
+            throw "RAM size ($([math]::Round($RAMBytes / 1GB, 1)) GB) exceeds host physical memory ($([math]::Round($maxRam / 1GB, 1)) GB)."
         }
         Write-Host "[+] Setting Startup Memory for ${VMName}: $([math]::Round($RAMBytes / 1GB, 1)) GB..." -ForegroundColor Green
         Set-VMMemory -VMName $VMName -StartupBytes $RAMBytes -DynamicMemoryEnabled $false -ErrorAction Stop
@@ -705,7 +867,7 @@ function Set-VMHardwareConfig {
     # 3. GPU-PV VRAM
     if ($VRAMMB -ge 0) {
         if ($VRAMMB -gt 4096) {
-            throw "Размер видеопамяти GPU-PV ($VRAMMB MB) превышает максимум хостовой видеокарты (4096 MB)."
+            throw "GPU-PV VRAM size ($VRAMMB MB) exceeds host GPU maximum (4096 MB)."
         }
         $existingGpu = Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue
         $currentMB = 0
@@ -775,21 +937,21 @@ function Rename-GamingVM {
     }
 
     if ([string]::IsNullOrWhiteSpace($NewVMName)) {
-        throw "Новое имя виртуальной машины не может быть пустым."
+        throw "New VM name cannot be empty."
     }
 
     if ($NewVMName -match '[\\/:*?"<>|]') {
-        throw "Имя виртуальной машины содержит недопустимые символы (\ / : * ? `"` < > |)."
+        throw "VM name contains invalid characters (\ / : * ? `"` < > |)."
     }
 
     $targetVM = Get-VM -Name $OldVMName -ErrorAction SilentlyContinue
     if (-not $targetVM) {
-        throw "Виртуальная машина '$OldVMName' не найдена в Hyper-V."
+        throw "Virtual machine '$OldVMName' not found in Hyper-V."
     }
 
     $existing = Get-VM -Name $NewVMName -ErrorAction SilentlyContinue
     if ($existing) {
-        throw "Виртуальная машина с именем '$NewVMName' уже существует."
+        throw "Virtual machine named '$NewVMName' already exists."
     }
 
     Write-Host "[+] Renaming Hyper-V VM from '$OldVMName' to '$NewVMName'..." -ForegroundColor Green
@@ -880,12 +1042,12 @@ function Set-VMStaticIP {
     $IPAddress = $IPAddress.Trim()
 
     if ($IPAddress -notmatch '^192\.168\.100\.(\d+)$') {
-        throw "IP адрес '$IPAddress' не принадлежит сети 192.168.100.x (допустимый диапазон 192.168.100.2 - 192.168.100.254)."
+        throw "IP address '$IPAddress' is not in subnet 192.168.100.x (valid range 192.168.100.2 - 192.168.100.254)."
     }
 
     $octet = [int]$Matches[1]
     if ($octet -lt 2 -or $octet -gt 254) {
-        throw "Последний октет IP адреса ($octet) должен быть в диапазоне от 2 до 254 (1 зарезервирован под шлюз хоста)."
+        throw "IP address last octet ($octet) must be between 2 and 254 (1 is reserved for host gateway)."
     }
 
     # Check for IP collisions across all configs, maps, and live adapters
@@ -920,7 +1082,7 @@ function Set-VMStaticIP {
     }
 
     if ($usedIps.ContainsKey($IPAddress)) {
-        throw "IP адрес '$IPAddress' уже используется виртуальной машиной '$($usedIps[$IPAddress])'."
+        throw "IP address '$IPAddress' is already in use by virtual machine '$($usedIps[$IPAddress])'."
     }
 
     Write-Host "[+] Configuring static IP '$IPAddress' for $VMName..." -ForegroundColor Green

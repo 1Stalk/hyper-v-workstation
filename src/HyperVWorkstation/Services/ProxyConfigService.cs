@@ -30,7 +30,7 @@ public sealed partial class ProxyConfigService
         ["AM6"] = "192.168.100.16"
     };
 
-    [GeneratedRegex(@"(?:Gaming-VM|AM)(\d+)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(\d+)$", RegexOptions.IgnoreCase)]
     private static partial Regex VmNumberRegex();
 
     [GeneratedRegex(@"^\d+\.\d+\.\d+\.\d+$")]
@@ -88,6 +88,12 @@ public sealed partial class ProxyConfigService
                     parsed.Assignments = parsed.Assignments is null
                         ? new Dictionary<string, VmProxyAssignment>(StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, VmProxyAssignment>(parsed.Assignments, StringComparer.OrdinalIgnoreCase);
+
+                    if (RepairDuplicateProfileIds(parsed))
+                    {
+                        SaveConfigInternal(parsed);
+                        return CloneConfig(parsed);
+                    }
 
                     _cachedConfig = parsed;
                     _cachedWriteTimeUtc = writeTime;
@@ -271,6 +277,31 @@ public sealed partial class ProxyConfigService
         }
 
         return "192.168.100.11";
+    }
+
+    private static bool RepairDuplicateProfileIds(ProxyConfigFile config)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var changed = false;
+
+        foreach (var profile in config.Profiles)
+        {
+            if (string.IsNullOrWhiteSpace(profile.Id) || !seen.Add(profile.Id))
+            {
+                var nextIdx = 1;
+                string candidate;
+                do
+                {
+                    candidate = $"proxy-{nextIdx++}";
+                } while (seen.Contains(candidate));
+
+                profile.Id = candidate;
+                seen.Add(candidate);
+                changed = true;
+            }
+        }
+
+        return changed;
     }
 
     private void SaveConfigInternal(ProxyConfigFile config)

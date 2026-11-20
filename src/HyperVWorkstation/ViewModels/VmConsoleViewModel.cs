@@ -675,7 +675,8 @@ public sealed partial class VmConsoleViewModel : ObservableObject
         if (vm.IsBusy) return;
 
         var isProxy = SelectedProxyModeIndex == 1;
-        var profileId = SelectedProxyProfile?.Id;
+        var selectedProfile = SelectedProxyProfile;
+        var profileId = selectedProfile?.Id;
         if (isProxy && string.IsNullOrWhiteSpace(profileId))
         {
             Notify("SOCKS5 Прокси", "Выберите или добавьте профиль прокси.", true);
@@ -683,9 +684,11 @@ public sealed partial class VmConsoleViewModel : ObservableObject
         }
 
         vm.IsBusy = true;
-        vm.BusyText = isProxy ? "Включение прокси..." : "Отключение прокси...";
+        vm.BusyText = isProxy ? "Применение прокси..." : "Отключение прокси...";
         using var _ = BeginGlobalTask($"Настройка маршрутизации {vm.Name}...");
-        AppendLog($"Применение сетевой маршрутизации для {vm.Name}...");
+        AppendLog(isProxy
+            ? $"Применение SOCKS5 '{selectedProfile!.Name}' ({selectedProfile.Server}:{selectedProfile.Port}) для {vm.Name} ({vm.IpAddress})..."
+            : $"Отключение прокси для {vm.Name} (перевод на прямой Интернет хоста)...");
 
         try
         {
@@ -694,9 +697,12 @@ public sealed partial class VmConsoleViewModel : ObservableObject
             var profArg = !string.IsNullOrWhiteSpace(profileId)
                 ? $" -ProfileId '{PowerShellRunnerService.EscapeSingleQuoted(profileId)}'"
                 : string.Empty;
+            var ipArg = !string.IsNullOrWhiteSpace(vm.IpAddress) && vm.IpAddress != "-"
+                ? $" -VMIP '{PowerShellRunnerService.EscapeSingleQuoted(vm.IpAddress)}'"
+                : string.Empty;
 
             var res = await _services.PowerShell.RunHostProxyCommandAsync(
-                $"Set-VMProxyRouting -VMName '{eVm}' -Enabled {enabledLit}{profArg}",
+                $"Set-VMProxyRouting -VMName '{eVm}' -Enabled {enabledLit}{profArg}{ipArg}",
                 AppendLog);
 
             if (!res.Success)
@@ -707,8 +713,8 @@ public sealed partial class VmConsoleViewModel : ObservableObject
             _services.ProxyConfig.InvalidateCache();
             if (isProxy)
             {
-                AppendLog($"SOCKS5 Прокси [{profileId}] активирован для {vm.Name}! Kill-Switch включен.");
-                Notify("Прокси активирован", $"{vm.Name} переведена на SOCKS5 (Kill-Switch активен).", false);
+                AppendLog($"SOCKS5 Прокси '{selectedProfile!.Name}' ({selectedProfile.Server}:{selectedProfile.Port}) активирован для {vm.Name}! Kill-Switch включен.");
+                Notify("Прокси активирован", $"{vm.Name} → {selectedProfile.Name} ({selectedProfile.Server}:{selectedProfile.Port}).", false);
             }
             else
             {
@@ -716,7 +722,7 @@ public sealed partial class VmConsoleViewModel : ObservableObject
                 Notify("Прямое подключение", $"Прокси отключен для {vm.Name}.", false);
             }
 
-            ReloadProxyProfilesFromConfig();
+            ReloadProxyProfilesFromConfig(profileId);
             await _services.VmMonitor.RefreshNowAsync();
             SyncProxyControlsFromVm(vm);
         }

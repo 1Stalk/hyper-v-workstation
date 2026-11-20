@@ -287,8 +287,8 @@ if ($netAdapter) {
     Enable-NetAdapter -Name $netAdapter.Name -Confirm:$false -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
     & netsh interface ipv4 set address name="$($netAdapter.Name)" static $ip 255.255.255.0 192.168.100.1 1
-    & netsh interface ipv4 set dns name="$($netAdapter.Name)" static 1.1.1.1 primary
-    & netsh interface ipv4 add dns name="$($netAdapter.Name)" 8.8.8.8 index=2
+    & netsh interface ipv4 set dns name="$($netAdapter.Name)" static 9.9.9.9 primary
+    & netsh interface ipv4 add dns name="$($netAdapter.Name)" 149.112.112.112 index=2
     Set-NetIPInterface -InterfaceIndex $netAdapter.ifIndex -Dhcp Disabled -ErrorAction SilentlyContinue
     Write-Host "[+] Configured IP: $ip"
 }

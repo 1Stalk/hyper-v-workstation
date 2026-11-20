@@ -56,7 +56,7 @@ if (-not $isDirectMode) {
         Disable-NetAdapter -Name $internetNic.Name -Confirm:$false -ErrorAction SilentlyContinue
     }
 
-    # 2. Configure Gaming NIC: Static IP + Gateway 192.168.100.1 + DNS 1.1.1.1
+    # 2. Configure Gaming NIC: Static IP + Gateway 192.168.100.1 + DNS 9.9.9.9
     if ($gamingNic) {
         $currentIP = (Get-NetIPAddress -InterfaceIndex $gamingNic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress
         if ($currentIP -notcontains $targetIp) {
@@ -70,10 +70,10 @@ if (-not $isDirectMode) {
             route add 0.0.0.0 mask 0.0.0.0 192.168.100.1 metric 1 -p | Out-Null
         }
 
-        # Ensure DNS is set to 1.1.1.1, 8.8.8.8
+        # Ensure DNS is set to 9.9.9.9, 149.112.112.112
         $currentDns = (Get-DnsClientServerAddress -InterfaceIndex $gamingNic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-        if ($currentDns -notcontains "1.1.1.1") {
-            Set-DnsClientServerAddress -InterfaceIndex $gamingNic.ifIndex -ServerAddresses @("1.1.1.1", "8.8.8.8") -ErrorAction SilentlyContinue
+        if ($currentDns -notcontains "9.9.9.9") {
+            Set-DnsClientServerAddress -InterfaceIndex $gamingNic.ifIndex -ServerAddresses @("9.9.9.9", "149.112.112.112") -ErrorAction SilentlyContinue
             Clear-DnsClientCache
         }
     }

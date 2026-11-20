@@ -77,7 +77,7 @@ if ($sunSvc) {
 
 # Internet connectivity check
 $gwPing = Test-Connection -ComputerName "192.168.100.1" -Count 1 -Quiet -ErrorAction SilentlyContinue
-$dnsPing = Test-Connection -ComputerName "1.1.1.1" -Count 1 -Quiet -ErrorAction SilentlyContinue
+$dnsPing = Test-Connection -ComputerName "9.9.9.9" -Count 1 -Quiet -ErrorAction SilentlyContinue
 Write-Host "    Gateway Reachable:  $($gwPing)"
 Write-Host "    Internet Reachable: $($dnsPing)"
 

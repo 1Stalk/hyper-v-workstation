@@ -102,9 +102,10 @@ public sealed class CoreLogicTests
             var staticResolved = svc2.ResolveVmIpAddress("Gaming-VM9", null, cfg);
             Assert.Equal("192.168.100.19", staticResolved);
 
-            // Without assignment, falls back to VM name suffix
+            // Without assignment, falls back to VM name suffix (Gaming-VM7, BM4, etc.)
             var suffixResolved = svc2.ResolveVmIpAddress("Gaming-VM7", null, cfg);
             Assert.Equal("192.168.100.17", suffixResolved);
+            Assert.Equal("192.168.100.14", svc2.ResolveVmIpAddress("BM4", null, cfg));
         }
         finally
         {
@@ -185,6 +186,59 @@ public sealed class CoreLogicTests
         foreach (var app in usedAppearances)
         {
             Assert.True(Enum.TryParse<Wpf.Ui.Controls.ControlAppearance>(app, out _), $"Invalid ControlAppearance: {app}");
+        }
+    }
+
+    [Fact]
+    public void ProxyConfigService_AutoRepairsDuplicateProfileIdsOnLoad()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"hv_ws_dup_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var profilesPath = Path.Combine(tempDir, "proxy-profiles.json");
+            var examplePath = Path.Combine(tempDir, "proxy-profiles.example.json");
+            File.WriteAllText(profilesPath, """
+                {
+                  "profiles": [
+                    { "id": "proxy-2", "name": "First", "server": "1.1.1.1", "port": 1080 },
+                    { "id": "proxy-2", "name": "Second", "server": "2.2.2.2", "port": 1080 }
+                  ],
+                  "assignments": {
+                    "Gaming-VM1": { "enabled": true, "profileId": "proxy-2", "ip": "192.168.100.11" }
+                  }
+                }
+                """);
+
+            var svc = new ProxyConfigService(profilesPath, examplePath);
+            var cfg = svc.LoadConfig();
+
+            Assert.Equal(2, cfg.Profiles.Count);
+            Assert.Equal("proxy-2", cfg.Profiles[0].Id);
+            Assert.NotEqual(cfg.Profiles[0].Id, cfg.Profiles[1].Id);
+            Assert.Equal("2.2.2.2", cfg.Profiles[1].Server);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PowerShellScriptsWithNonAscii_MustHaveUtf8BomForWindowsPowerShell51()
+    {
+        var repoRoot = PathResolver.FindRepoRoot(AppContext.BaseDirectory);
+        var scriptsDir = Path.Combine(repoRoot, "scripts");
+        Assert.True(Directory.Exists(scriptsDir), $"Scripts dir not found at {scriptsDir}");
+
+        foreach (var file in Directory.EnumerateFiles(scriptsDir, "*.ps1", SearchOption.AllDirectories))
+        {
+            var bytes = File.ReadAllBytes(file);
+            var hasNonAscii = bytes.Any(b => b >= 0x80);
+            if (!hasNonAscii) continue;
+
+            var hasUtf8Bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+            Assert.True(hasUtf8Bom, $"PowerShell 5.1 script contains non-ASCII text without UTF-8 BOM: {file}");
         }
     }
 }
