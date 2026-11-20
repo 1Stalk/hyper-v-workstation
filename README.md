@@ -10,7 +10,7 @@ A lightweight, automated management platform for high-performance Windows 11 vir
 
 ## Features
 
-- **VMware-style GUI Console**: Built-in management interface with 1-click VM actions (Power, Reset, HW settings, VM rename).
+- **Modern Fluent GUI Console (.NET 8 + WPF-UI)**: Responsive, non-blocking Windows 11 desktop management console with background WMI polling, integrated First-Time Setup Wizard, live streaming logs, and 1-click VM actions (Power, HW settings, VM rename, Proxy routing).
 - **Moonlight Streaming**: Windowed 60 FPS, ultra-low latency desktop streaming with raw mouse input capture.
 - **Fast Differencing Cloning**: Deploy new ready-to-use virtual machines in ~20 seconds using VHDX differencing disks.
 - **Anti-VM Hardware Spoofing**: Built-in randomizer for SMBIOS, Motherboard/Chassis serials, System UUID, MAC addresses, SCSI disk IDs, and Windows registry identifiers.

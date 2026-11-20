@@ -80,3 +80,9 @@ $RECYCLE.BIN/
 .vscode/
 .idea/
 .example/
+.vs/
+
+# .NET build outputs (native UI app)
+src/**/bin/
+src/**/obj/
+dist/

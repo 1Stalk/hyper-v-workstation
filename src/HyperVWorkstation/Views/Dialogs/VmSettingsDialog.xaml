@@ -1,0 +1,136 @@
+<ui:FluentWindow x:Class="HyperVWorkstation.Views.Dialogs.VmSettingsDialog"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 Title="Настройки виртуальной машины"
+                 Width="540"
+                 Height="690"
+                 ResizeMode="NoResize"
+                 WindowStartupLocation="CenterOwner"
+                 ExtendsContentIntoTitleBar="True"
+                 WindowBackdropType="Mica"
+                 WindowCornerPreference="Round"
+                 Background="#18181B">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0" x:Name="DlgTitleBar" Title="Настройки виртуальной машины" ShowMaximize="False" ShowMinimize="False" Height="38" />
+
+        <Grid Grid.Row="1" Margin="22,8,22,18">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <Grid Grid.Row="0" Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                    <TextBlock Text="Конфигурация ресурсов и сети NAT" FontSize="15" FontWeight="SemiBold" Foreground="#FAFAFA" />
+                    <TextBlock x:Name="TxtHostLimits" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,2,0,0" />
+                </StackPanel>
+                <Border Grid.Column="1" x:Name="BadgeState" CornerRadius="10" Padding="10,4" VerticalAlignment="Center" Background="#27272A">
+                    <TextBlock x:Name="TxtState" Text="ОСТАНОВЛЕНА" FontSize="10" FontWeight="Bold" Foreground="#D4D4D8" />
+                </Border>
+            </Grid>
+
+            <!-- Running VM Warning -->
+            <Border Grid.Row="1"
+                    x:Name="PnlRunningWarning"
+                    Visibility="Collapsed"
+                    Background="#2A1F10"
+                    BorderBrush="#F59E0B"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,8"
+                    Margin="0,0,0,12">
+                <TextBlock Text="Внимание: ВМ работает. Для изменения CPU, RAM или GPU-PV виртуальная машина должна быть выключена. При сохранении будет предложено остановить ВМ автоматически."
+                           FontSize="11"
+                           Foreground="#FBBF24"
+                           TextWrapping="Wrap" />
+            </Border>
+
+            <!-- Field 1: Name -->
+            <StackPanel Grid.Row="2" x:Name="PnlFields1" Margin="0,0,0,11">
+                <TextBlock Text="Имя виртуальной машины:" FontWeight="SemiBold" FontSize="12" Foreground="#E4E4E7" Margin="0,0,0,4" />
+                <ui:TextBox x:Name="TxtVmName" />
+                <TextBlock Text="Имя в Hyper-V, сетевых маршрутах и файле C:\Setup\vmname.txt" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,3,0,0" />
+            </StackPanel>
+
+            <!-- Field 2: CPU -->
+            <StackPanel Grid.Row="3" Margin="0,0,0,11">
+                <TextBlock Text="Процессор (Ядра vCPU):" FontWeight="SemiBold" FontSize="12" Foreground="#E4E4E7" Margin="0,0,0,4" />
+                <ComboBox x:Name="CmbCpu" />
+                <TextBlock x:Name="TxtCpuHint" Text="Виртуальные процессоры с поддержкой VT-x/EPT" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,3,0,0" />
+            </StackPanel>
+
+            <!-- Field 3: RAM -->
+            <StackPanel Grid.Row="4" Margin="0,0,0,11">
+                <TextBlock Text="Оперативная память (RAM, ГБ):" FontWeight="SemiBold" FontSize="12" Foreground="#E4E4E7" Margin="0,0,0,4" />
+                <ComboBox x:Name="CmbRam" />
+                <TextBlock Text="Статическая память с гарантированным выделением" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,3,0,0" />
+            </StackPanel>
+
+            <!-- Field 4: GPU-PV VRAM -->
+            <StackPanel Grid.Row="5" Margin="0,0,0,11">
+                <TextBlock x:Name="TxtVramLabel" Text="GPU-PV Видеопамять:" FontWeight="SemiBold" FontSize="12" Foreground="#E4E4E7" Margin="0,0,0,4" />
+                <ComboBox x:Name="CmbVram" />
+                <TextBlock Text="Аппаратное деление видеопамяти через Hyper-V GPU Partitioning" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,3,0,0" />
+            </StackPanel>
+
+            <!-- Field 5: NAT Static IP -->
+            <StackPanel Grid.Row="6" Margin="0,0,0,11">
+                <TextBlock Text="Статический IP адрес NAT (Сеть 192.168.100.x):" FontWeight="SemiBold" FontSize="12" Foreground="#E4E4E7" Margin="0,0,0,4" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBox Grid.Column="0" x:Name="TxtIp" Margin="0,0,8,0" />
+                    <ui:Button Grid.Column="1" x:Name="BtnSuggestIp" Content="Свободный IP" Icon="{ui:SymbolIcon Wand24}" Appearance="Secondary" Click="BtnSuggestIp_Click" />
+                </Grid>
+                <TextBlock Text="Шлюз 192.168.100.1 • Синхронизируется с C:\Setup\ip.txt и правилами Sing-box" FontSize="11" Foreground="{StaticResource DimTextBrush}" Margin="0,3,0,0" />
+            </StackPanel>
+
+            <!-- Status & Action Buttons -->
+            <Grid Grid.Row="7" VerticalAlignment="Bottom">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,10">
+                    <ui:ProgressRing x:Name="BusyRing" Width="15" Height="15" IsIndeterminate="True" Visibility="Collapsed" Margin="0,0,8,0" />
+                    <TextBlock x:Name="TxtStatus" Text="" FontSize="11" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <ui:Button x:Name="BtnSave"
+                               Content="Сохранить изменения"
+                               Icon="{ui:SymbolIcon Save24}"
+                               Appearance="Primary"
+                               IsDefault="True"
+                               Margin="0,0,8,0"
+                               Click="BtnSave_Click" />
+                    <ui:Button x:Name="BtnCancel"
+                               Content="Отмена"
+                               Appearance="Secondary"
+                               IsCancel="True"
+                               Click="BtnCancel_Click" />
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Grid>
+</ui:FluentWindow>

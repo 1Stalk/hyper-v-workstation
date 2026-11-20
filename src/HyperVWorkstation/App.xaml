@@ -1,0 +1,38 @@
+<Application x:Class="HyperVWorkstation.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+             xmlns:helpers="clr-namespace:HyperVWorkstation.Helpers">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ui:ThemesDictionary Theme="Dark" />
+                <ui:ControlsDictionary />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Value Converters -->
+            <helpers:HexToBrushConverter x:Key="HexToBrush" />
+            <helpers:BoolToVisibilityConverter x:Key="BoolToVis" />
+            <helpers:BoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True" />
+            <helpers:NullToVisibilityConverter x:Key="NullToVis" />
+            <helpers:NullToVisibilityConverter x:Key="InvNullToVis" Invert="True" />
+            <helpers:InverseBoolConverter x:Key="InvBool" />
+
+            <!-- Palette Brushes -->
+            <SolidColorBrush x:Key="SurfaceCardBrush" Color="#1C1C21" />
+            <SolidColorBrush x:Key="SurfaceSidebarBrush" Color="#131317" />
+            <SolidColorBrush x:Key="SurfaceConsoleBrush" Color="#0E0E11" />
+            <SolidColorBrush x:Key="SubtleBorderBrush" Color="#2D2D35" />
+            <SolidColorBrush x:Key="MutedTextBrush" Color="#A1A1AA" />
+            <SolidColorBrush x:Key="DimTextBrush" Color="#71717A" />
+
+            <!-- Card Border Style -->
+            <Style x:Key="FluentCardBorder" TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>
