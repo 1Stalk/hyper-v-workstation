@@ -15,10 +15,15 @@ param(
     [string]$NatSubnet = "192.168.100.0/24",
     [string]$NatName = "VM-Gaming-NAT",
     [Alias("SkipSunshine")]
-    [switch]$SkipStreaming
+    [switch]$SkipStreaming = $true
 )
 
 $ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path $PSScriptRoot -Parent
+if ($SkipStreaming) {
+    Write-Host "[*] Sunshine/Moonlight firewall rules skipped by default (pass -SkipStreaming:`$false to include)." -ForegroundColor DarkGray
+}
 
 # Auto-elevate or require Administrator
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())

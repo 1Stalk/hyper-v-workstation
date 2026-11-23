@@ -5,14 +5,16 @@ public sealed record HostHardwareInfo(
     int LogicalCores,
     double TotalRamGb,
     string GpuName,
-    int GpuVramMb)
+    int GpuVramMb,
+    ulong TotalPartitionUnits = 1_000_000_000UL)
 {
     public static HostHardwareInfo Default => new(
         CpuName: "Hyper-V Host CPU",
         LogicalCores: Environment.ProcessorCount,
         TotalRamGb: 16,
         GpuName: "GPU-PV Adapter",
-        GpuVramMb: 4096);
+        GpuVramMb: 4096,
+        TotalPartitionUnits: 1_000_000_000UL);
 
     public string FooterSummary =>
         $"Hyper-V GPU Partitioning Management Suite • {CpuName} ({LogicalCores} потоков) • {GpuName}";

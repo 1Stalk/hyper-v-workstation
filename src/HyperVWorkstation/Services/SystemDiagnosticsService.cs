@@ -27,18 +27,20 @@ public sealed class SystemDiagnosticsService
         var adminTask = CheckAdminAndOsAsync(cancellationToken);
         var hyperVTask = CheckHyperVAsync(cancellationToken);
         var gpuTask = CheckGpuAsync(cancellationToken);
+        var hostHwTask = _wmi.GetHostHardwareInfoAsync(cancellationToken);
         var toolsTask = Task.Run(() => CheckTools(skipStreaming), cancellationToken);
         var isoTask = Task.Run(CheckIso, cancellationToken);
         var softTask = Task.Run(CheckDesktopSoftware, cancellationToken);
         var diskTask = Task.Run(() => CheckDiskSpace(vhdDir), cancellationToken);
         var netVmTask = CheckNetworkAndVmAsync(vhdDir, targetVmName, cancellationToken);
 
-        await Task.WhenAll(adminTask, hyperVTask, gpuTask, toolsTask, isoTask, softTask, diskTask, netVmTask)
+        await Task.WhenAll(adminTask, hyperVTask, gpuTask, hostHwTask, toolsTask, isoTask, softTask, diskTask, netVmTask)
             .ConfigureAwait(false);
 
         var admin = await adminTask;
         var (hvCheck, showEnableHv) = await hyperVTask;
-        var gpu = await gpuTask;
+        var (gpu, isAmdGpu) = await gpuTask;
+        var hostHw = await hostHwTask;
         var (toolsCheck, toolsReady, toolsBadge) = await toolsTask;
         var iso = await isoTask;
         var soft = await softTask;
@@ -62,7 +64,10 @@ public sealed class SystemDiagnosticsService
             DriversReady: driversReady,
             BaseVhdReady: baseExists,
             FirstVmReady: vmExists,
-            ToolsBadgeLabel: toolsBadge);
+            ToolsBadgeLabel: toolsBadge,
+            IsAmdGpu: isAmdGpu,
+            HostGpuVramMb: hostHw.GpuVramMb,
+            TotalPartitionUnits: hostHw.TotalPartitionUnits);
     }
 
     private static Task<DiagnosticCheckResult> CheckAdminAndOsAsync(CancellationToken ct)
@@ -148,37 +153,71 @@ public sealed class SystemDiagnosticsService
         }, ct);
     }
 
-    private async Task<DiagnosticCheckResult> CheckGpuAsync(CancellationToken ct)
+    private async Task<(DiagnosticCheckResult Check, bool IsAmdGpu)> CheckGpuAsync(CancellationToken ct)
     {
-        var nvCount = await Task.Run(() =>
+        var drivers = await Task.Run(() =>
         {
+            var list = new List<(string Name, string Provider, string Version, string Inf)>();
             try
             {
-                var dir = @"C:\Windows\System32\DriverStore\FileRepository";
-                return Directory.Exists(dir) ? Directory.GetDirectories(dir, "nv_disp*").Length : 0;
+                using var s = new ManagementObjectSearcher(
+                    @"\\.\root\cimv2",
+                    "SELECT DeviceName, DriverProviderName, DriverVersion, InfName, DeviceID FROM Win32_PnPSignedDriver WHERE DeviceClass = 'DISPLAY'");
+                foreach (ManagementObject obj in s.Get())
+                {
+                    using (obj)
+                    {
+                        var name = obj["DeviceName"]?.ToString()?.Trim() ?? string.Empty;
+                        var devId = obj["DeviceID"]?.ToString()?.Trim() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        if (!devId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (name.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("Parsec", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("LuminonCore", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        list.Add((
+                            name,
+                            obj["DriverProviderName"]?.ToString()?.Trim() ?? string.Empty,
+                            obj["DriverVersion"]?.ToString()?.Trim() ?? string.Empty,
+                            obj["InfName"]?.ToString()?.Trim() ?? string.Empty));
+                    }
+                }
             }
             catch
             {
-                return 0;
+                // Ignore WMI query failures
             }
+            return list;
         }, ct).ConfigureAwait(false);
 
         var partGpus = await _wmi.GetPartitionableGpuNamesAsync(ct).ConfigureAwait(false);
+        var primary = drivers.FirstOrDefault();
+        var isAmd = drivers.Any(d =>
+            d.Provider.Contains("AMD", StringComparison.OrdinalIgnoreCase)
+            || d.Provider.Contains("Advanced Micro Devices", StringComparison.OrdinalIgnoreCase)
+            || d.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)
+            || d.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase));
 
-        if (nvCount > 0 && partGpus.Count > 0)
+        if (!string.IsNullOrWhiteSpace(primary.Name) && partGpus.Count > 0)
         {
-            return new DiagnosticCheckResult("GPU", DiagnosticState.Ok, "Драйвер найден • GPU-PV поддерживается",
-                $"[OK] NVIDIA DriverStore: {nvCount} пакет(ов), GPU-PV: {string.Join(", ", partGpus)}");
+            return (new DiagnosticCheckResult("GPU", DiagnosticState.Ok, $"{primary.Name} • GPU-PV OK",
+                $"[OK] GPU: {primary.Name} ({primary.Provider}, v{primary.Version}, INF: {primary.Inf}), GPU-PV: {string.Join(", ", partGpus)}"), isAmd);
         }
 
-        if (nvCount > 0)
+        if (!string.IsNullOrWhiteSpace(primary.Name))
         {
-            return new DiagnosticCheckResult("GPU", DiagnosticState.Warning, "Драйвер есть, GPU-PV не обнаружен",
-                $"[!] NVIDIA DriverStore найден ({nvCount}), но Msvm_PartitionableGpu не вернул GPU.");
+            return (new DiagnosticCheckResult("GPU", DiagnosticState.Warning, $"{primary.Name}, GPU-PV не обнаружен",
+                $"[!] GPU обнаружен ({primary.Name}, {primary.Provider}), но Msvm_PartitionableGpu не вернул GPU."), isAmd);
         }
 
-        return new DiagnosticCheckResult("GPU", DiagnosticState.Error, "Драйвер NVIDIA не найден в DriverStore",
-            @"[!] Драйверы NVIDIA не найдены в C:\Windows\System32\DriverStore\FileRepository\nv_disp*");
+        return (new DiagnosticCheckResult("GPU", DiagnosticState.Error, "Драйвер видеокарты не найден",
+            "[!] Физическая видеокарта с активным драйвером (AMD / NVIDIA / Intel) не найдена."), false);
     }
 
     private (DiagnosticCheckResult Check, bool Ready, string BadgeLabel) CheckTools(bool skipStreaming)

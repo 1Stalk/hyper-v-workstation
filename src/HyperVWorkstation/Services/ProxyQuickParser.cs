@@ -133,14 +133,26 @@ public static partial class ProxyQuickParser
     }
 
     public static ulong CalculateVramUnits(int vramMb)
+        => CalculateVramUnits(vramMb, hostVramMb: 4096);
+
+    public static ulong CalculateVramUnits(int vramMb, int hostVramMb, ulong totalPartitionUnits = 1_000_000_000UL)
     {
         if (vramMb <= 0) return 0;
-        return (ulong)Math.Round((vramMb / 4096.0) * 1_000_000_000.0);
+        var effectiveHostMb = hostVramMb > 0 ? hostVramMb : 4096;
+        var effectiveTotal = totalPartitionUnits > 0 ? totalPartitionUnits : 1_000_000_000UL;
+        var scaled = (ulong)Math.Round(((double)vramMb / effectiveHostMb) * effectiveTotal);
+        if (scaled == 0) return 1;
+        return Math.Min(scaled, effectiveTotal);
     }
 
     public static int CalculateVramMb(ulong maxPartitionVramUnits)
+        => CalculateVramMb(maxPartitionVramUnits, hostVramMb: 4096);
+
+    public static int CalculateVramMb(ulong maxPartitionVramUnits, int hostVramMb, ulong totalPartitionUnits = 1_000_000_000UL)
     {
         if (maxPartitionVramUnits == 0) return 0;
-        return (int)Math.Round((maxPartitionVramUnits / 1_000_000_000.0) * 4096.0);
+        var effectiveHostMb = hostVramMb > 0 ? hostVramMb : 4096;
+        var effectiveTotal = totalPartitionUnits > 0 ? totalPartitionUnits : 1_000_000_000UL;
+        return (int)Math.Round(((double)maxPartitionVramUnits / effectiveTotal) * effectiveHostMb);
     }
 }

@@ -597,6 +597,61 @@ public sealed partial class VmConsoleViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private async Task DeleteVmAsync(VmItemViewModel? target)
+    {
+        var vm = target ?? SelectedVm;
+        if (vm is null || vm.IsBusy) return;
+
+        var msg = vm.IsRunning
+            ? $"Виртуальная машина '{vm.Name}' сейчас запущена.\n\nУдаление остановит и полностью удалит ВМ '{vm.Name}', её виртуальный диск (.vhdx) и привязки прокси. Базовый диск Gaming-Base.vhdx затронут не будет.\n\nУдалить '{vm.Name}'?"
+            : $"Полностью удалить виртуальную машину '{vm.Name}'?\n\nБудут удалены конфигурация ВМ в Hyper-V, её виртуальный диск (.vhdx) и запись в proxy-profiles.json. Базовый диск Gaming-Base.vhdx затронут не будет.";
+
+        if (ConfirmAction is not null && !ConfirmAction(msg, "Удаление виртуальной машины"))
+        {
+            return;
+        }
+
+        var vmName = vm.Name;
+        vm.IsBusy = true;
+        vm.BusyText = "Удаление...";
+        using var _ = BeginGlobalTask($"Удаление {vmName}...");
+        AppendLog($"Удаление виртуальной машины '{vmName}'...");
+
+        try
+        {
+            var eName = PowerShellRunnerService.EscapeSingleQuoted(vmName);
+            var res = await _services.PowerShell.RunHostProxyCommandAsync(
+                $"Remove-GamingVM -VMName '{eName}' -DeleteDiskFiles -ForceStop",
+                AppendLog);
+
+            if (!res.Success)
+            {
+                throw new InvalidOperationException(FirstNonEmpty(res.StandardError, res.StandardOutput, "Ошибка удаления ВМ."));
+            }
+
+            _services.ProxyConfig.InvalidateCache();
+            AppendLog($"Виртуальная машина '{vmName}' успешно удалена.");
+            Notify("VM удалена", $"Виртуальная машина '{vmName}' удалена.", false);
+            await _services.VmMonitor.RefreshNowAsync();
+            ReloadProxyProfilesFromConfig();
+            if (SelectedVm is not null)
+            {
+                SyncProxyControlsFromVm(SelectedVm);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[!] Ошибка удаления ВМ '{vmName}': {ex.Message}");
+            Notify("Ошибка удаления", ex.Message, true);
+        }
+        finally
+        {
+            vm.IsBusy = false;
+            vm.BusyText = string.Empty;
+        }
+    }
+
+    [RelayCommand]
     private async Task CloneVmAsync()
     {
         if (PromptCloneDialogAsync is null) return;
@@ -618,7 +673,7 @@ public sealed partial class VmConsoleViewModel : ObservableObject
         var cfg = _services.ProxyConfig.LoadConfig();
         var usedIps = Vms.Select(v => v.IpAddress).Concat(cfg.Assignments.Values.Select(a => a.Ip));
         var defaultIp = ProxyQuickParser.SuggestNextFreeNatIp(usedIps, 10 + nextNum);
-        var defaultSkipSunshine = File.Exists(_services.Paths.NoSunshineFlagFile);
+        const bool defaultSkipSunshine = true;
 
         var dialogRes = await PromptCloneDialogAsync(defaultName, defaultIp, defaultSkipSunshine);
         if (dialogRes is null) return;
@@ -828,6 +883,39 @@ public sealed partial class VmConsoleViewModel : ObservableObject
         catch (Exception ex)
         {
             AppendLog($"[!] Ошибка запуска vmconnect: {ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private void OpenRdp()
+    {
+        var vm = SelectedVm;
+        if (vm is null)
+        {
+            Notify("RDP подключение", "Выберите виртуальную машину.", true);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(vm.IpAddress) || vm.IpAddress == "-")
+        {
+            Notify("RDP подключение", $"Не удалось определить IP адрес для '{vm.Name}'.", true);
+            return;
+        }
+
+        try
+        {
+            AppendLog($"Запуск RDP (mstsc) к {vm.Name} ({vm.IpAddress})...");
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "mstsc.exe",
+                Arguments = $"/v:{vm.IpAddress}",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[!] Ошибка запуска RDP: {ex.Message}");
+            Notify("Ошибка RDP", ex.Message, true);
         }
     }
 

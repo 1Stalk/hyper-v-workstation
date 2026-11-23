@@ -87,34 +87,39 @@ $NewMacAddress  = $SelectedPrefix + (Get-RandomHex 6)
 # 2. Modify SMBIOS via Hyper-V WMI v2
 Write-Host "[1/5] Modifying SMBIOS (BIOS, Board, Chassis, UUID) via WMI v2..." -ForegroundColor Yellow
 
-$Namespace = "root\virtualization\v2"
-$ComputerSystem = Get-WmiObject -Namespace $Namespace -Class Msvm_ComputerSystem -Filter "ElementName = '$VMName'"
+Add-Type -AssemblyName System.Management -ErrorAction SilentlyContinue
+$wmiScope = New-Object System.Management.ManagementScope("\\.\root\virtualization\v2")
+$wmiScope.Connect()
+$escapedVmName = $VMName.Replace("'", "''")
+$csSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_ComputerSystem WHERE ElementName = '$escapedVmName'")))
+$ComputerSystem = $csSearcher.Get() | Select-Object -First 1
 
 if (-not $ComputerSystem) {
     throw "Failed to locate Msvm_ComputerSystem for $VMName"
 }
 
-$SettingData = Get-WmiObject -Namespace $Namespace -Class Msvm_VirtualSystemSettingData |
-    Where-Object { $_.ElementName -eq $VMName -and $_.InstanceID -like "*$($ComputerSystem.Name)*" }
+$vssdSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_VirtualSystemSettingData WHERE ElementName = '$escapedVmName'")))
+$SettingData = $vssdSearcher.Get() | Where-Object { $_["InstanceID"] -like "*$($ComputerSystem['Name'])*" } | Select-Object -First 1
 
 if (-not $SettingData) {
     throw "Failed to locate Msvm_VirtualSystemSettingData for $VMName"
 }
 
 # Apply new serials
-$SettingData['BIOSSerialNumber']      = $NewBiosSerial
-$SettingData['BaseBoardSerialNumber'] = $NewBoardSerial
-$SettingData['ChassisSerialNumber']   = $NewChassisSerial
-$SettingData['ChassisAssetTag']       = $NewAssetTag
-$SettingData['BIOSGUID']              = "{$NewBiosGuid}"
+$SettingData["BIOSSerialNumber"]      = $NewBiosSerial
+$SettingData["BaseBoardSerialNumber"] = $NewBoardSerial
+$SettingData["ChassisSerialNumber"]   = $NewChassisSerial
+$SettingData["ChassisAssetTag"]       = $NewAssetTag
+$SettingData["BIOSGUID"]              = "{$NewBiosGuid}"
 
-$VMMS = Get-WmiObject -Namespace $Namespace -Class Msvm_VirtualSystemManagementService
+$vmmsSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_VirtualSystemManagementService")))
+$VMMS = $vmmsSearcher.Get() | Select-Object -First 1
 $MethodParams = $VMMS.GetMethodParameters("ModifySystemSettings")
 $MethodParams["SystemSettings"] = $SettingData.GetText([System.Management.TextFormat]::CimDtd20)
 
 $Result = $VMMS.InvokeMethod("ModifySystemSettings", $MethodParams, $null)
 
-if ($Result.ReturnValue -eq 0 -or $Result.ReturnValue -eq 4096) {
+if ($Result["ReturnValue"] -eq 0 -or $Result["ReturnValue"] -eq 4096) {
     Write-Host "  [+] SMBIOS successfully updated:" -ForegroundColor Green
     Write-Host "      - BIOS Serial:       $NewBiosSerial"
     Write-Host "      - BaseBoard Serial:  $NewBoardSerial"
@@ -122,7 +127,7 @@ if ($Result.ReturnValue -eq 0 -or $Result.ReturnValue -eq 4096) {
     Write-Host "      - Asset Tag:         $NewAssetTag"
     Write-Host "      - System BIOSGUID:   {$NewBiosGuid}"
 } else {
-    Write-Warning "  [!] WMI returned return code: $($Result.ReturnValue)"
+    Write-Warning "  [!] WMI returned return code: $($Result['ReturnValue'])"
 }
 
 # 3. Reset VHDX SCSI Disk Identifier
@@ -169,29 +174,44 @@ if ($CycleGpuPV) {
         if (-not $PSBoundParameters.ContainsKey('VRAMUnits') -and $gpuAdapters[0].MaxPartitionVRAM) {
             $VRAMUnits = $gpuAdapters[0].MaxPartitionVRAM
         }
+        $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Where-Object {
+            (-not $hostInstancePath) -or ($_.Name -eq $hostInstancePath)
+        } | Select-Object -First 1
+        $vramCap = if ($partGpu -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
+        $computeCap = if ($partGpu -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
+        $decodeCap = if ($partGpu -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
+        $encodeMax = if ($partGpu -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+
+        $vramAlloc = [uint64][math]::Min($VRAMUnits, $vramCap)
+        $computeAlloc = [uint64][math]::Min($VRAMUnits, $computeCap)
+        $decodeAlloc = [uint64][math]::Min($VRAMUnits, $decodeCap)
+        $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
+
         Remove-VMGpuPartitionAdapter -VMName $VMName
         Start-Sleep -Milliseconds 500
         if ($hostInstancePath) {
             Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $hostInstancePath
+        } elseif ($partGpu -and $partGpu.Name) {
+            Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $partGpu.Name
         } else {
             Add-VMGpuPartitionAdapter -VMName $VMName
         }
         
         Set-VMGpuPartitionAdapter -VMName $VMName `
             -MinPartitionVRAM 1 `
-            -MaxPartitionVRAM $VRAMUnits `
-            -OptimalPartitionVRAM $VRAMUnits `
+            -MaxPartitionVRAM $vramAlloc `
+            -OptimalPartitionVRAM $vramAlloc `
             -MinPartitionCompute 1 `
-            -MaxPartitionCompute $VRAMUnits `
-            -OptimalPartitionCompute $VRAMUnits `
+            -MaxPartitionCompute $computeAlloc `
+            -OptimalPartitionCompute $computeAlloc `
             -MinPartitionDecode 1 `
-            -MaxPartitionDecode $VRAMUnits `
-            -OptimalPartitionDecode $VRAMUnits `
-            -MinPartitionEncode 1 `
-            -MaxPartitionEncode 18446744073709551615 `
-            -OptimalPartitionEncode 18446744073709551615
+            -MaxPartitionDecode $decodeAlloc `
+            -OptimalPartitionDecode $decodeAlloc `
+            -MinPartitionEncode $encodeMin `
+            -MaxPartitionEncode $encodeMax `
+            -OptimalPartitionEncode $encodeMax
             
-        Write-Host "  [+] GPU-PV adapter cycled and re-configured ($VRAMUnits units VRAM)" -ForegroundColor Green
+        Write-Host "  [+] GPU-PV adapter cycled and re-configured ($vramAlloc units VRAM)" -ForegroundColor Green
     } else {
         Write-Host "  [-] No active GPU Partition Adapter found on $VMName." -ForegroundColor DarkGray
     }

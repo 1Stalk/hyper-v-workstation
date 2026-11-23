@@ -54,6 +54,8 @@
                             <MenuItem Header="Спуфинг HWID..." Command="{Binding RandomizeHwidCommand}" />
                             <Separator />
                             <MenuItem Header="Открыть окно (Moonlight)" Command="{Binding OpenStreamCommand}" />
+                            <Separator />
+                            <MenuItem Header="Удалить VM..." Foreground="#F87171" Command="{Binding DeleteVmCommand}" />
                         </ContextMenu>
                     </ListBox.ContextMenu>
                     <ListBox.ItemContainerStyle>
@@ -229,9 +231,20 @@
                            Margin="0,0,8,6"
                            Command="{Binding StopVmCommand}"
                            IsEnabled="{Binding HasSelectedVm}" />
+                <ui:Button Content="Консоль (vmconnect)"
+                           Icon="{ui:SymbolIcon Desktop24}"
+                           Appearance="Primary"
+                           Margin="0,0,8,6"
+                           Command="{Binding OpenHyperVManagerCommand}" />
+                <ui:Button Content="RDP (mstsc)"
+                           Icon="{ui:SymbolIcon WindowConsole20}"
+                           Appearance="Secondary"
+                           Margin="0,0,8,6"
+                           Command="{Binding OpenRdpCommand}"
+                           IsEnabled="{Binding HasSelectedVm}" />
                 <ui:Button Content="Открыть окно (Moonlight)"
                            Icon="{ui:SymbolIcon Video24}"
-                           Appearance="Primary"
+                           Appearance="Secondary"
                            Margin="0,0,8,6"
                            Command="{Binding OpenStreamCommand}"
                            IsEnabled="{Binding HasSelectedVm}" />
@@ -250,14 +263,9 @@
                 <ui:Button Content="Спуфинг HWID"
                            Icon="{ui:SymbolIcon ShieldKeyhole24}"
                            Appearance="Secondary"
-                           Margin="0,0,8,6"
+                           Margin="0,0,0,6"
                            Command="{Binding RandomizeHwidCommand}"
                            IsEnabled="{Binding HasSelectedVm}" />
-                <ui:Button Content="Hyper-V Manager"
-                           Icon="{ui:SymbolIcon WindowConsole20}"
-                           Appearance="Secondary"
-                           Margin="0,0,0,6"
-                           Command="{Binding OpenHyperVManagerCommand}" />
             </WrapPanel>
 
             <!-- 4 Hardware Resource Cards -->

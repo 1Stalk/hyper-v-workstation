@@ -8,7 +8,7 @@
     applies Winhance privacy and UI tweaks (classic context menu, show extensions, disable telemetry),
     deploys desktop tools (Chrome, RealVNC, RustDesk, Winhance, WinRAR) to Desktop,
     injects unattended answer file (Gamer user, autologon, high performance),
-    injects host NVIDIA GPU-PV drivers into HostDriverStore, System32, and SysWOW64,
+    injects host GPU-PV drivers (AMD / NVIDIA / Intel) into HostDriverStore, System32, and SysWOW64,
     and stages Virtual Display Driver (1024x768 @ 60Hz) and Sunshine with auto-run scripts.
 #>
 
@@ -23,7 +23,7 @@ param(
     [string]$StagingRoot = "",
     [string]$DesktopToolsSource = "",
     [Alias("SkipStreaming")]
-    [switch]$SkipSunshine
+    [switch]$SkipSunshine = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -131,9 +131,13 @@ $isoMount = Mount-DiskImage -ImagePath $IsoPath -StorageType ISO -PassThru
 Start-Sleep -Seconds 2
 $isoDrive = (Get-Volume -DiskImage $isoMount).DriveLetter
 $wimPath = "${isoDrive}:\sources\install.wim"
-
 if (-not (Test-Path $wimPath)) {
-    throw "install.wim not found on mounted ISO (${isoDrive}:\sources\install.wim)"
+    $esdPath = "${isoDrive}:\sources\install.esd"
+    if (Test-Path $esdPath) {
+        $wimPath = $esdPath
+    } else {
+        throw "install.wim / install.esd not found on mounted ISO (${isoDrive}:\sources\)"
+    }
 }
 Write-Host "[*] ISO mounted at ${isoDrive}: (WIM: $wimPath)" -ForegroundColor Gray
 
@@ -475,14 +479,18 @@ powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Setup\instal
 "@
 [System.IO.File]::WriteAllText("$setupScriptsDir\SetupComplete.cmd", $setupCompleteCmd, [System.Text.Encoding]::ASCII)
 
-# 11. Inject Host NVIDIA Drivers
-Write-Host "[+] Injecting GPU-PV NVIDIA Drivers..." -ForegroundColor Green
+# 11. Inject Host GPU-PV Drivers (AMD / NVIDIA / Intel)
+Write-Host "[+] Injecting GPU-PV Host Drivers..." -ForegroundColor Green
 $destHostDriverStore = "${winLetter}:\Windows\System32\HostDriverStore\FileRepository"
 New-Item -ItemType Directory -Path $destHostDriverStore -Force | Out-Null
 
 Copy-Item -Path "$stagingDrivers\HostDriverStore\FileRepository\*" -Destination $destHostDriverStore -Recurse -Force
-Copy-Item -Path "$stagingDrivers\System32\*" -Destination "${winLetter}:\Windows\System32" -Force
-Copy-Item -Path "$stagingDrivers\SysWOW64\*" -Destination "${winLetter}:\Windows\SysWOW64" -Force
+if ((Test-Path "$stagingDrivers\System32") -and (Get-ChildItem "$stagingDrivers\System32" -Force | Select-Object -First 1)) {
+    Copy-Item -Path "$stagingDrivers\System32\*" -Destination "${winLetter}:\Windows\System32" -Recurse -Force
+}
+if ((Test-Path "$stagingDrivers\SysWOW64") -and (Get-ChildItem "$stagingDrivers\SysWOW64" -Force | Select-Object -First 1)) {
+    Copy-Item -Path "$stagingDrivers\SysWOW64\*" -Destination "${winLetter}:\Windows\SysWOW64" -Recurse -Force
+}
 
 # 12. Copy Guest Setup Packages (VDD, NefCon, Sunshine, Script, HWID tools)
 Write-Host "[+] Copying Guest Setup packages to ${winLetter}:\Setup..." -ForegroundColor Green
@@ -494,6 +502,8 @@ if ($SkipSunshine) {
     Write-Host "[*] Sunshine installation disabled for master image (-SkipSunshine)." -ForegroundColor DarkGray
     Remove-Item -Path "$guestSetupTarget\sunshine.msi" -Force -ErrorAction SilentlyContinue
     Set-Content -Path "$guestSetupTarget\no_sunshine.flag" -Value "1" -Encoding ASCII
+} else {
+    Remove-Item -Path "$guestSetupTarget\no_sunshine.flag" -Force -ErrorAction SilentlyContinue
 }
 
 Set-Content -Path "$guestSetupTarget\ip.txt" -Value $GuestIP -Encoding ASCII

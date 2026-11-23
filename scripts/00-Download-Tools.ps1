@@ -21,7 +21,7 @@ param(
     [switch]$Force,
     [switch]$CheckOnly,
     [Alias("SkipSunshine")]
-    [switch]$SkipStreaming
+    [switch]$SkipStreaming = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +29,9 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
 $StagingDir = Join-Path $RepoRoot "staging"
+if ($SkipStreaming) {
+    Write-Host "[*] Sunshine/Moonlight skipped by default (pass -SkipStreaming:`$false to include)." -ForegroundColor DarkGray
+}
 $ToolsDir = Join-Path $RepoRoot "tools"
 $SingBoxDir = Join-Path $ToolsDir "sing-box"
 $MoonlightDir = Join-Path $ToolsDir "moonlight"
@@ -310,7 +313,7 @@ $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue
 if ($partGpu) {
     Write-Host "[OK] Host Partitionable GPU detected: $($partGpu.Name -join ', ')" -ForegroundColor Green
 } else {
-    Write-Host "[!] Note: No partitionable GPU detected. Make sure Hyper-V and NVIDIA drivers are installed." -ForegroundColor DarkGray
+    Write-Host "[!] Note: No partitionable GPU detected. Make sure Hyper-V and GPU drivers (AMD/NVIDIA/Intel) are installed." -ForegroundColor DarkGray
 }
 
 Write-Host "`nPrerequisites preparation complete! Next step: run scripts\01-Setup-Network.ps1" -ForegroundColor Green

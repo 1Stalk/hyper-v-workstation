@@ -801,6 +801,77 @@ function Update-VHDSetupFile {
     }
 }
 
+function Get-HostGpuPartitionInfo {
+    $hostVramMb = 4096
+    $totalUnits = [uint64]1000000000
+    $encodeMax = [uint64]18446744073709551615
+    $instancePath = $null
+
+    $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Select-Object -First 1
+    $targetPnpId = $null
+    if ($partGpu) {
+        $instancePath = $partGpu.Name
+        if ($partGpu.MaxPartitionVRAM -and $partGpu.MaxPartitionVRAM -gt 0) {
+            $totalUnits = [uint64]$partGpu.MaxPartitionVRAM
+        }
+        if ($partGpu.MaxPartitionEncode -and $partGpu.MaxPartitionEncode -gt 0) {
+            $encodeMax = [uint64]$partGpu.MaxPartitionEncode
+        }
+        if ($partGpu.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
+            $targetPnpId = $Matches[1].Replace('#', '\')
+        }
+    }
+
+    try {
+        $vcs = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+            $_.PNPDeviceID -like 'PCI\*' -and $_.Name -notmatch 'Microsoft Basic|Hyper-V|Virtual Display|MttVDD'
+        }
+        $vc = $null
+        if ($targetPnpId) {
+            $vc = $vcs | Where-Object { $_.PNPDeviceID -ieq $targetPnpId } | Select-Object -First 1
+        }
+        if (-not $vc) {
+            $vc = $vcs | Select-Object -First 1
+        }
+        if ($vc) {
+            $detectedBytes = [uint64]0
+            $pnpDev = Get-PnpDevice -InstanceId $vc.PNPDeviceID -ErrorAction SilentlyContinue
+            if ($pnpDev) {
+                $drvSub = ($pnpDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data
+                if ($drvSub) {
+                    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drvSub"
+                    if (Test-Path $regPath) {
+                        $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+                        $qw = $props.'HardwareInformation.qwMemorySize'
+                        if ($qw -and [uint64]$qw -ge 256MB) {
+                            $detectedBytes = [uint64]$qw
+                        } elseif ($props.'HardwareInformation.MemorySize') {
+                            $rawMem = $props.'HardwareInformation.MemorySize'
+                            $memVal = if ($rawMem -is [byte[]]) { [BitConverter]::ToUInt32($rawMem, 0) } else { [uint64]$rawMem }
+                            if ($memVal -ge 256MB) { $detectedBytes = [uint64]$memVal }
+                        }
+                    }
+                }
+            }
+            if ($detectedBytes -eq 0 -and $vc.AdapterRAM -and [uint64]$vc.AdapterRAM -ge 256MB) {
+                $detectedBytes = [uint64]$vc.AdapterRAM
+            }
+            if ($detectedBytes -ge 256MB) {
+                $mb = [int][math]::Round($detectedBytes / 1048576.0)
+                if ($mb -ge 4090 -and $mb -le 4096) { $mb = 4096 }
+                $hostVramMb = $mb
+            }
+        }
+    } catch {}
+
+    return [PSCustomObject]@{
+        VramMb       = $hostVramMb
+        TotalUnits   = $totalUnits
+        EncodeMax    = $encodeMax
+        InstancePath = $instancePath
+    }
+}
+
 function Set-VMHardwareConfig {
     [CmdletBinding()]
     param(
@@ -812,6 +883,9 @@ function Set-VMHardwareConfig {
     )
 
     $vm = Get-VM -Name $VMName -ErrorAction Stop
+    $hostGpu = Get-HostGpuPartitionInfo
+    $hostMaxVramMb = $hostGpu.VramMb
+    $totalVramUnits = [double]$hostGpu.TotalUnits
 
     $needsStop = $false
     if ($CPUCount -gt 0 -and $CPUCount -ne $vm.ProcessorCount) { $needsStop = $true }
@@ -820,7 +894,7 @@ function Set-VMHardwareConfig {
         $gpu = Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue
         $currentMB = 0
         if ($gpu -and $gpu.MaxPartitionVRAM) {
-            $currentMB = [math]::Round(($gpu.MaxPartitionVRAM / 1000000000) * 4096)
+            $currentMB = [math]::Round(($gpu.MaxPartitionVRAM / $totalVramUnits) * $hostMaxVramMb)
         }
         if ($VRAMMB -ne $currentMB) { $needsStop = $true }
     }
@@ -866,13 +940,13 @@ function Set-VMHardwareConfig {
 
     # 3. GPU-PV VRAM
     if ($VRAMMB -ge 0) {
-        if ($VRAMMB -gt 4096) {
-            throw "GPU-PV VRAM size ($VRAMMB MB) exceeds host GPU maximum (4096 MB)."
+        if ($VRAMMB -gt $hostMaxVramMb) {
+            throw "GPU-PV VRAM size ($VRAMMB MB) exceeds host GPU maximum ($hostMaxVramMb MB)."
         }
         $existingGpu = Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue
         $currentMB = 0
         if ($existingGpu -and $existingGpu.MaxPartitionVRAM) {
-            $currentMB = [math]::Round(($existingGpu.MaxPartitionVRAM / 1000000000) * 4096)
+            $currentMB = [math]::Round(($existingGpu.MaxPartitionVRAM / $totalVramUnits) * $hostMaxVramMb)
         }
 
         if ($VRAMMB -ne $currentMB -or (-not $existingGpu -and $VRAMMB -gt 0)) {
@@ -884,10 +958,17 @@ function Set-VMHardwareConfig {
             } else {
                 if (-not $existingGpu) {
                     Write-Host "[+] Adding GPU-PV partition adapter to $VMName..." -ForegroundColor Green
-                    Add-VMGpuPartitionAdapter -VMName $VMName -ErrorAction Stop
+                    if ($hostGpu.InstancePath) {
+                        Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $hostGpu.InstancePath -ErrorAction Stop
+                    } else {
+                        Add-VMGpuPartitionAdapter -VMName $VMName -ErrorAction Stop
+                    }
                 }
-                $vramUnits = [uint64]([double]$VRAMMB / 4096.0 * 1000000000.0)
-                Write-Host "[+] Configuring GPU-PV VRAM: $VRAMMB MB ($vramUnits units) on $VMName..." -ForegroundColor Green
+                $vramUnits = [uint64][math]::Min([uint64][math]::Round(([double]$VRAMMB / [double]$hostMaxVramMb) * $totalVramUnits), [uint64]$hostGpu.TotalUnits)
+                if ($vramUnits -lt 1) { $vramUnits = [uint64]1 }
+                $encodeMax = $hostGpu.EncodeMax
+                $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
+                Write-Host "[+] Configuring GPU-PV VRAM: $VRAMMB MB ($vramUnits units of $hostMaxVramMb MB) on $VMName..." -ForegroundColor Green
                 Set-VMGpuPartitionAdapter -VMName $VMName `
                     -MinPartitionVRAM 1 `
                     -MaxPartitionVRAM $vramUnits `
@@ -898,9 +979,9 @@ function Set-VMHardwareConfig {
                     -MinPartitionDecode 1 `
                     -MaxPartitionDecode $vramUnits `
                     -OptimalPartitionDecode $vramUnits `
-                    -MinPartitionEncode 1 `
-                    -MaxPartitionEncode 18446744073709551615 `
-                    -OptimalPartitionEncode 18446744073709551615 `
+                    -MinPartitionEncode $encodeMin `
+                    -MaxPartitionEncode $encodeMax `
+                    -OptimalPartitionEncode $encodeMax `
                     -ErrorAction Stop
             }
         }
@@ -910,7 +991,7 @@ function Set-VMHardwareConfig {
     $updatedGpu = Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue
     $finalVRAM = 0
     if ($updatedGpu -and $updatedGpu.MaxPartitionVRAM) {
-        $finalVRAM = [math]::Round(($updatedGpu.MaxPartitionVRAM / 1000000000) * 4096)
+        $finalVRAM = [math]::Round(($updatedGpu.MaxPartitionVRAM / $totalVramUnits) * $hostMaxVramMb)
     }
 
     return [PSCustomObject]@{
@@ -1153,8 +1234,141 @@ function Set-VMStaticIP {
     }
 }
 
+function Remove-GamingVM {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][string]$VMName,
+        [switch]$DeleteDiskFiles = $true,
+        [switch]$ForceStop
+    )
+
+    $VMName = $VMName.Trim()
+    if ([string]::IsNullOrWhiteSpace($VMName)) {
+        throw "VM name cannot be empty."
+    }
+
+    $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+    if (-not $vm) {
+        throw "Virtual machine '$VMName' not found in Hyper-V."
+    }
+
+    if ($vm.State -ne 'Off') {
+        if (-not $ForceStop) {
+            throw "Virtual machine '$VMName' must be turned off before deletion."
+        }
+        Write-Host "[*] Stopping running VM '$VMName' before deletion..." -ForegroundColor Yellow
+        Stop-VM -Name $VMName -TurnOff -Force -ErrorAction Stop
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            $cur = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+            if (-not $cur -or $cur.State -eq 'Off') { break }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+
+    $diskPaths = @(
+        Get-VMHardDiskDrive -VMName $VMName -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Path |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Select-Object -Unique
+    )
+    $snapshotPaths = @()
+    $snapshots = @(Get-VMSnapshot -VMName $VMName -ErrorAction SilentlyContinue)
+    if ($snapshots.Count -gt 0) {
+        foreach ($snap in $snapshots) {
+            foreach ($sd in @($snap.HardDrives)) {
+                if ($sd.Path) { $snapshotPaths += $sd.Path }
+            }
+        }
+        Write-Host "[*] Removing $($snapshots.Count) snapshot(s) for '$VMName'..." -ForegroundColor Gray
+        $snapshots | Remove-VMSnapshot -IncludeAllChildSnapshots -Confirm:$false -ErrorAction SilentlyContinue
+    }
+
+    # Protect any VHDX still referenced by other VMs (directly or as a parent differencing base)
+    $protectedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($otherVm in @(Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $VMName })) {
+        foreach ($otherDisk in @(Get-VMHardDiskDrive -VMName $otherVm.Name -ErrorAction SilentlyContinue)) {
+            if (-not [string]::IsNullOrWhiteSpace($otherDisk.Path)) {
+                [void]$protectedPaths.Add($otherDisk.Path)
+                try {
+                    $vhdMeta = Get-VHD -Path $otherDisk.Path -ErrorAction SilentlyContinue
+                    if ($vhdMeta -and -not [string]::IsNullOrWhiteSpace($vhdMeta.ParentPath)) {
+                        [void]$protectedPaths.Add($vhdMeta.ParentPath)
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    Write-Host "[+] Removing Hyper-V VM '$VMName'..." -ForegroundColor Yellow
+    Remove-VM -Name $VMName -Force -ErrorAction Stop
+
+    $deletedDisks = @()
+    $skippedDisks = @()
+    if ($DeleteDiskFiles) {
+        $allCandidateDisks = @($diskPaths + $snapshotPaths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        foreach ($dp in $allCandidateDisks) {
+            $leaf = [System.IO.Path]::GetFileName($dp)
+            if ($protectedPaths.Contains($dp) -or $leaf -ieq 'Gaming-Base.vhdx') {
+                Write-Host "    [*] Preserving shared/base disk: $dp" -ForegroundColor DarkGray
+                $skippedDisks += $dp
+                continue
+            }
+            if (Test-Path -LiteralPath $dp) {
+                try {
+                    Dismount-VHD -Path $dp -ErrorAction SilentlyContinue | Out-Null
+                    Remove-Item -LiteralPath $dp -Force -ErrorAction Stop
+                    Write-Host "    -> Deleted virtual disk: $dp" -ForegroundColor Gray
+                    $deletedDisks += $dp
+                } catch {
+                    Write-Warning "Failed to delete disk '$dp': $($_.Exception.Message)"
+                    $skippedDisks += $dp
+                }
+            }
+        }
+    }
+
+    # Clean up proxy-profiles.json assignment (case-insensitive)
+    $hadActiveProxy = $false
+    $cfg = Get-ProxyConfig
+    if ($cfg -and $cfg.assignments) {
+        $matchingKeys = @($cfg.assignments.PSObject.Properties | Where-Object { $_.Name -ieq $VMName } | Select-Object -ExpandProperty Name)
+        foreach ($k in $matchingKeys) {
+            if ($cfg.assignments.$k -and $cfg.assignments.$k.enabled) {
+                $hadActiveProxy = $true
+            }
+            $cfg.assignments.PSObject.Properties.Remove($k)
+        }
+        if ($matchingKeys.Count -gt 0) {
+            Save-ProxyConfig $cfg
+            Write-Host "    -> Removed '$VMName' from proxy-profiles.json" -ForegroundColor Gray
+        }
+    }
+
+    if ($Script:VMIPMap -and $Script:VMIPMap.ContainsKey($VMName)) {
+        $Script:VMIPMap.Remove($VMName)
+    }
+
+    # Rebuild sing-box configuration (and reload if running & this VM had an active proxy route)
+    $hasAnyProxied = Build-SingBoxConfig
+    if ($hadActiveProxy -and (Get-Process sing-box -ErrorAction SilentlyContinue)) {
+        if ($hasAnyProxied) {
+            Start-ProxyEngine
+        } else {
+            Stop-ProxyEngine
+        }
+    }
+
+    return [PSCustomObject]@{
+        Success      = $true
+        VMName       = $VMName
+        DeletedDisks = $deletedDisks
+        SkippedDisks = $skippedDisks
+    }
+}
+
 if ($MyInvocation.MyCommand.CommandType -eq 'Script' -and $ExecutionContext.SessionState.Module) {
     Export-ModuleMember -Function Get-ProxyConfig, Save-ProxyConfig, Test-ProxyEndpoint, Build-SingBoxConfig, `
                                 Start-ProxyEngine, Stop-ProxyEngine, Set-VMProxyRouting, Get-VMProxyState, Remove-ProxyProfile, `
-                                Set-VMHardwareConfig, Rename-GamingVM, Set-VMStaticIP, Update-VHDSetupFile -ErrorAction SilentlyContinue
+                                Set-VMHardwareConfig, Rename-GamingVM, Set-VMStaticIP, Remove-GamingVM, Update-VHDSetupFile -ErrorAction SilentlyContinue
 }

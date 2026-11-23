@@ -70,6 +70,23 @@ public sealed class CoreLogicTests
         Assert.Equal(vramMb, ProxyQuickParser.CalculateVramMb(expectedUnits));
     }
 
+    [Theory]
+    [InlineData(0, 8192, 0UL)]
+    [InlineData(512, 8192, 62_500_000UL)]
+    [InlineData(1024, 8192, 125_000_000UL)]
+    [InlineData(2048, 8192, 250_000_000UL)]
+    [InlineData(4096, 8192, 500_000_000UL)]
+    [InlineData(6144, 8192, 750_000_000UL)]
+    [InlineData(8192, 8192, 1_000_000_000UL)]
+    [InlineData(16384, 8192, 1_000_000_000UL)]
+    public void VramUnitConversion_WithHostVram_ScalesAndClampsAccurately(int vramMb, int hostVramMb, ulong expectedUnits)
+    {
+        var units = ProxyQuickParser.CalculateVramUnits(vramMb, hostVramMb);
+        Assert.Equal(expectedUnits, units);
+        var expectedBackMb = Math.Min(vramMb, hostVramMb);
+        Assert.Equal(expectedBackMb, ProxyQuickParser.CalculateVramMb(units, hostVramMb));
+    }
+
     [Fact]
     public void ProxyConfigService_ReadsWritesAndCachesConfig()
     {

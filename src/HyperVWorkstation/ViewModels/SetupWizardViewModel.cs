@@ -105,6 +105,8 @@ public sealed partial class SetupWizardViewModel : ObservableObject
     private readonly object _logSync = new();
     private CancellationTokenSource? _pipelineCts;
     private bool _initialized;
+    private int _hostGpuVramMb = 4096;
+    private ulong _totalPartitionUnits = 1_000_000_000UL;
 
     public ObservableCollection<DiagnosticRowViewModel> Diagnostics { get; }
     public ObservableCollection<SetupStepViewModel> Steps { get; }
@@ -156,7 +158,7 @@ public sealed partial class SetupWizardViewModel : ObservableObject
     private string _vramMb = "1024";
 
     [ObservableProperty]
-    private bool _skipStreaming;
+    private bool _skipStreaming = true;
 
     [ObservableProperty]
     private string _logText = string.Empty;
@@ -178,7 +180,7 @@ public sealed partial class SetupWizardViewModel : ObservableObject
         {
             new("Admin", "Права / ОС:"),
             new("HyperV", "Hyper-V (vmms):"),
-            new("GPU", "NVIDIA + GPU-PV:"),
+            new("GPU", "GPU + GPU-PV:"),
             new("Tools", "Утилиты (00):"),
             new("ISO", "Windows 11 ISO:"),
             new("Soft", "Софт Desktop:"),
@@ -194,11 +196,11 @@ public sealed partial class SetupWizardViewModel : ObservableObject
             new(1, "Шаг 1. Настройка сети Hyper-V и NAT (01-Setup-Network.ps1)",
                 "Создаёт VM-Gaming-Switch (192.168.100.1/24), WinNAT и правила Firewall для Moonlight/Sunshine.",
                 isChecked: true),
-            new(2, "Шаг 2. Стейджинг видеодрайвера NVIDIA хоста (02-Prepare-Drivers.ps1)",
-                "Извлекает драйвер GPU хоста из DriverStore, собирает VDD, Sunshine и гостевые скрипты.",
+            new(2, "Шаг 2. Стейджинг видеодрайвера GPU хоста (02-Prepare-Drivers.ps1)",
+                "Извлекает драйвер GPU хоста (AMD / NVIDIA / Intel) из DriverStore, собирает VDD и скрипты.",
                 isChecked: true),
             new(3, "Шаг 3. Сборка базового диска Gaming-Base.vhdx (03-Build-GamingVM.ps1)",
-                @"Offline DISM из ISO (~3-5 мин): Windows 11 Pro, драйверы NVIDIA, unattend, софт из software\desktop.",
+                @"Offline DISM из ISO (~3-5 мин): Windows 11 Pro, драйверы GPU, unattend, софт из software\desktop.",
                 isChecked: true),
             new(4, "Шаг 4. Создание и настройка первой VM (04-Configure-GPU-PV.ps1)",
                 "Differencing VHDX, уникальный HWID/SMBIOS/MAC, выделение GPU-PV и автоконфигурация.",
@@ -209,9 +211,17 @@ public sealed partial class SetupWizardViewModel : ObservableObject
     public async Task InitializeOnceAsync()
     {
         if (_initialized) return;
-        _initialized = true;
 
-        SkipStreaming = File.Exists(_services.Paths.NoSunshineFlagFile);
+        try
+        {
+            var hw = await _services.Wmi.GetHostHardwareInfoAsync();
+            _hostGpuVramMb = hw.GpuVramMb;
+            _totalPartitionUnits = hw.TotalPartitionUnits;
+        }
+        catch { }
+
+        SkipStreaming = true;
+        _initialized = true;
         await RunDiagnosticsAsync();
     }
 
@@ -243,6 +253,8 @@ public sealed partial class SetupWizardViewModel : ObservableObject
         try
         {
             var report = await _services.Diagnostics.RunDiagnosticsAsync(VhdDir.Trim(), VmName.Trim(), SkipStreaming);
+            _hostGpuVramMb = report.HostGpuVramMb > 0 ? report.HostGpuVramMb : 4096;
+            _totalPartitionUnits = report.TotalPartitionUnits > 0 ? report.TotalPartitionUnits : 1_000_000_000UL;
 
             foreach (var check in report.Checks)
             {
@@ -448,10 +460,10 @@ public sealed partial class SetupWizardViewModel : ObservableObject
         var ramBytes = (long)ram * 1024L * 1024L * 1024L;
 
         _ = int.TryParse(VramMb.Trim(), out var vram);
-        var vramUnits = ProxyQuickParser.CalculateVramUnits(vram);
+        var vramUnits = ProxyQuickParser.CalculateVramUnits(vram, _hostGpuVramMb, _totalPartitionUnits);
 
-        var skipStreamFlag = SkipStreaming ? " -SkipStreaming" : string.Empty;
-        var skipSunFlag = SkipStreaming ? " -SkipSunshine" : " -SkipSunshine:$false";
+        var skipStreamFlag = SkipStreaming ? "-SkipStreaming" : "-SkipStreaming:$false";
+        var skipSunFlag = SkipStreaming ? "-SkipSunshine" : "-SkipSunshine:$false";
 
         static string E(string s) => PowerShellRunnerService.EscapeSingleQuoted(s);
 
@@ -460,23 +472,23 @@ public sealed partial class SetupWizardViewModel : ObservableObject
             0 => new SetupStepSpec(0,
                 checkOnly ? "Проверка утилит (00)" : "Загрузка утилит (00)",
                 Path.Combine(_services.Paths.ScriptsDir, "00-Download-Tools.ps1"),
-                $"{(checkOnly ? "-CheckOnly" : string.Empty)}{skipStreamFlag}".Trim()),
+                $"{(checkOnly ? "-CheckOnly " : string.Empty)}{skipStreamFlag}".Trim()),
             1 => new SetupStepSpec(1,
                 "Настройка сети и NAT (01)",
                 Path.Combine(_services.Paths.ScriptsDir, "01-Setup-Network.ps1"),
-                skipStreamFlag.Trim()),
+                skipStreamFlag),
             2 => new SetupStepSpec(2,
                 "Подготовка драйверов GPU (02)",
                 Path.Combine(_services.Paths.ScriptsDir, "02-Prepare-Drivers.ps1"),
-                SkipStreaming ? "-SkipSunshine" : string.Empty),
+                skipSunFlag),
             3 => new SetupStepSpec(3,
                 "Сборка базового VHDX (03)",
                 Path.Combine(_services.Paths.ScriptsDir, "03-Build-GamingVM.ps1"),
-                $"-VHDPath '{E(baseVhd)}' -ImageIndex {isoIdx} -GuestIP '{E(guestIp)}'{(SkipStreaming ? " -SkipSunshine" : string.Empty)}"),
+                $"-VHDPath '{E(baseVhd)}' -ImageIndex {isoIdx} -GuestIP '{E(guestIp)}' {skipSunFlag}"),
             _ => new SetupStepSpec(4,
                 $"Создание VM '{vmName}' (04)",
                 Path.Combine(_services.Paths.ScriptsDir, "04-Configure-GPU-PV.ps1"),
-                $"-MasterVHDPath '{E(baseVhd)}' -VMName '{E(vmName)}' -VHDPath '{E(vmVhd)}' -GuestIP '{E(guestIp)}' -CPUCount {cpu} -MemoryBytes {ramBytes} -VRAMUnits {vramUnits}{skipSunFlag}")
+                $"-MasterVHDPath '{E(baseVhd)}' -VMName '{E(vmName)}' -VHDPath '{E(vmVhd)}' -GuestIP '{E(guestIp)}' -CPUCount {cpu} -MemoryBytes {ramBytes} -VRAMUnits {vramUnits} {skipSunFlag}")
         };
     }
 

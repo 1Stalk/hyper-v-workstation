@@ -138,7 +138,7 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
                     <TextBlock Text="Hyper-V Workstation — Мастер первой настройки нового ПК" FontSize="18" FontWeight="Bold" Foreground="#fafafa"/>
-                    <TextBlock Name="TxtRepoInfo" Text="Проверка окружения, подготовка сети, драйверов NVIDIA, базового VHDX и первой VM" FontSize="12" Foreground="#a1a1aa" Margin="0,2,0,0"/>
+                    <TextBlock Name="TxtRepoInfo" Text="Проверка окружения, подготовка сети, драйверов GPU, базового VHDX и первой VM" FontSize="12" Foreground="#a1a1aa" Margin="0,2,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Name="BtnRunDiagnostics" Content="🔍 Прогнать все тесты" Style="{StaticResource PrimaryButton}" Padding="14,8"/>
@@ -193,7 +193,7 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                 <TextBlock Grid.Row="1" Grid.Column="2" Name="ValHyperV" Text="..." Foreground="#a1a1aa" FontSize="12" TextTrimming="CharacterEllipsis"/>
 
                                 <TextBlock Grid.Row="2" Grid.Column="0" Name="IconGPU" Text="⏳"/>
-                                <TextBlock Grid.Row="2" Grid.Column="1" Text="NVIDIA + GPU-PV:" Foreground="#d4d4d8" FontSize="12"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Text="GPU + GPU-PV:" Foreground="#d4d4d8" FontSize="12"/>
                                 <TextBlock Grid.Row="2" Grid.Column="2" Name="ValGPU" Text="..." Foreground="#a1a1aa" FontSize="12" TextTrimming="CharacterEllipsis"/>
 
                                 <TextBlock Grid.Row="3" Grid.Column="0" Name="IconTools" Text="⏳"/>
@@ -278,7 +278,7 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                 </StackPanel>
                             </Grid>
 
-                            <CheckBox Name="ChkSkipStreaming" Content="Не устанавливать и не настраивать Sunshine / Moonlight" Margin="0,10,0,0" FontSize="12"
+                            <CheckBox Name="ChkSkipStreaming" IsChecked="True" Content="Не устанавливать и не настраивать Sunshine / Moonlight" Margin="0,10,0,0" FontSize="12"
                                       ToolTip="Пропускает установку Sunshine в ВМ, правила firewall и скачивание Moonlight (подходит для RealVNC, RustDesk, RDP)"/>
                         </StackPanel>
                     </Border>
@@ -350,8 +350,8 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                     </Grid.ColumnDefinitions>
                                     <CheckBox Grid.Column="0" Name="ChkStep2" IsChecked="True" Margin="0,0,10,0"/>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="Шаг 2. Стейджинг видеодрайвера NVIDIA хоста (02-Prepare-Drivers.ps1)" FontWeight="SemiBold" FontSize="13"/>
-                                        <TextBlock Text="Извлекает драйвер GPU хоста из DriverStore, собирает VDD, Sunshine и гостевые скрипты." FontSize="11" Foreground="#a1a1aa"/>
+                                        <TextBlock Text="Шаг 2. Стейджинг видеодрайвера GPU хоста (02-Prepare-Drivers.ps1)" FontWeight="SemiBold" FontSize="13"/>
+                                        <TextBlock Text="Извлекает драйвер GPU хоста (AMD / NVIDIA / Intel) из DriverStore, собирает VDD и скрипты." FontSize="11" Foreground="#a1a1aa"/>
                                     </StackPanel>
                                     <TextBlock Grid.Column="2" Name="StsStep2" Text="Ожидает" FontSize="11" FontWeight="Bold" Foreground="#a1a1aa" VerticalAlignment="Center" Margin="10,0"/>
                                     <Button Grid.Column="3" Name="BtnRunStep2" Content="▶ Запустить" Padding="12,5"/>
@@ -370,7 +370,7 @@ $RepoRoot = Split-Path $PSScriptRoot -Parent
                                     <CheckBox Grid.Column="0" Name="ChkStep3" IsChecked="True" Margin="0,0,10,0"/>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                         <TextBlock Text="Шаг 3. Сборка базового диска Gaming-Base.vhdx (03-Build-GamingVM.ps1)" FontWeight="SemiBold" FontSize="13"/>
-                                        <TextBlock Text="Offline DISM из ISO (~3-5 мин): Windows 11 Pro, драйверы NVIDIA, unattend, софт из software\desktop." FontSize="11" Foreground="#a1a1aa"/>
+                                        <TextBlock Text="Offline DISM из ISO (~3-5 мин): Windows 11 Pro, драйверы GPU, unattend, софт из software\desktop." FontSize="11" Foreground="#a1a1aa"/>
                                     </StackPanel>
                                     <TextBlock Grid.Column="2" Name="StsStep3" Text="Ожидает" FontSize="11" FontWeight="Bold" Foreground="#a1a1aa" VerticalAlignment="Center" Margin="10,0"/>
                                     <Button Grid.Column="3" Name="BtnRunStep3" Content="▶ Запустить" Padding="12,5"/>
@@ -556,20 +556,25 @@ function Invoke-Diagnostics {
         Write-Log "[!] $virtInfo. Нажмите кнопку 'Включить Hyper-V' вверху."
     }
 
-    # 3. NVIDIA Driver & GPU-PV
-    $nvRepos = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "nv_disp*" -ErrorAction SilentlyContinue
+    # 3. GPU Driver (AMD / NVIDIA / Intel) & GPU-PV
+    $displayDrivers = Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object {
+        $_.DeviceClass -eq 'DISPLAY' -and
+        $_.DeviceName -notmatch 'Microsoft Basic|Hyper-V|Virtual Display|MttVDD|Parsec|LuminonCore'
+    }
     $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue
-    if ($nvRepos -and $partGpu) {
-        Set-CheckRow $IconGPU $ValGPU "OK" "Драйвер найден • GPU-PV поддерживается"
-        Write-Log "[OK] NVIDIA DriverStore: $($nvRepos.Count) пакет(ов), GPU-PV: $($partGpu.Name -join ', ')"
-    } elseif ($nvRepos) {
-        Set-CheckRow $IconGPU $ValGPU "WARN" "Драйвер есть, GPU-PV не обнаружен (проверьте Hyper-V)"
+    if ($displayDrivers -and $partGpu) {
+        $primaryGpu = $displayDrivers | Select-Object -First 1
+        Set-CheckRow $IconGPU $ValGPU "OK" "$($primaryGpu.DeviceName) • GPU-PV OK"
+        Write-Log "[OK] GPU: $($primaryGpu.DeviceName) ($($primaryGpu.DriverProviderName), v$($primaryGpu.DriverVersion), INF: $($primaryGpu.InfName)), GPU-PV: $($partGpu.Name -join ', ')"
+    } elseif ($displayDrivers) {
+        $primaryGpu = $displayDrivers | Select-Object -First 1
+        Set-CheckRow $IconGPU $ValGPU "WARN" "$($primaryGpu.DeviceName), GPU-PV не обнаружен"
         $readyWarnings++
-        Write-Log "[!] NVIDIA DriverStore найден ($($nvRepos.Count)), но Get-VMHostPartitionableGpu не вернул GPU."
+        Write-Log "[!] GPU обнаружен ($($primaryGpu.DeviceName)), но Get-VMHostPartitionableGpu не вернул GPU."
     } else {
-        Set-CheckRow $IconGPU $ValGPU "ERR" "Драйвер NVIDIA не найден в DriverStore"
+        Set-CheckRow $IconGPU $ValGPU "ERR" "Драйвер видеокарты не найден"
         $readyErrors++
-        Write-Log "[!] Драйверы NVIDIA не найдены в C:\Windows\System32\DriverStore\FileRepository\nv_disp*"
+        Write-Log "[!] Физическая видеокарта с активным драйвером (AMD / NVIDIA / Intel) не найдена."
     }
 
     # 4. Required Binaries
@@ -777,15 +782,27 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
     $cpuCnt  = [int]$TxtCPU.Text.Trim()
     $ramBytes = ([int64]$TxtRAM.Text.Trim()) * 1GB
     $vramMB   = [uint64]$TxtVRAM.Text.Trim()
-    # 1,000,000,000 units = 4096 MB (250,000,000 units = 1024 MB), matching HyperV-Workstation.ps1
-    $vramUnits = if ($vramMB -gt 0) { [uint64][math]::Round(([double]$vramMB / 4096.0) * 1000000000.0) } else { [uint64]0 }
+    $hostVramMb = 4096.0
+    $hostTotalUnits = 1000000000.0
+    try {
+        $proxyMgr = Join-Path $PSScriptRoot "Host-Proxy-Manager.ps1"
+        if (Test-Path $proxyMgr) {
+            . $proxyMgr
+            $hg = Get-HostGpuPartitionInfo
+            if ($hg) {
+                $hostVramMb = [double]$hg.VramMb
+                $hostTotalUnits = [double]$hg.TotalUnits
+            }
+        }
+    } catch {}
+    $vramUnits = if ($vramMB -gt 0) { [uint64][math]::Min([uint64][math]::Round(([double]$vramMB / $hostVramMb) * $hostTotalUnits), [uint64]$hostTotalUnits) } else { [uint64]0 }
     $skipStreaming = ($ChkSkipStreaming.IsChecked -eq $true)
-    $skipStreamFlag = if ($skipStreaming) { " -SkipStreaming" } else { "" }
-    $skipSunFlag    = if ($skipStreaming) { " -SkipSunshine" } else { " -SkipSunshine:`$false" }
+    $skipStreamFlag = if ($skipStreaming) { "-SkipStreaming" } else { "-SkipStreaming:`$false" }
+    $skipSunFlag    = if ($skipStreaming) { "-SkipSunshine" } else { "-SkipSunshine:`$false" }
 
     switch ($stepNum) {
         0 {
-            $args = ($(if ($checkOnlyMode) { "-CheckOnly" } else { "" }) + $skipStreamFlag).Trim()
+            $args = ($(if ($checkOnlyMode) { "-CheckOnly $skipStreamFlag" } else { $skipStreamFlag })).Trim()
             return @{
                 Num = 0; Title = $(if ($checkOnlyMode) { "Проверка утилит (00)" } else { "Загрузка утилит (00)" })
                 Script = Join-Path $PSScriptRoot "00-Download-Tools.ps1"
@@ -797,7 +814,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 1; Title = "Настройка сети и NAT (01)"
                 Script = Join-Path $PSScriptRoot "01-Setup-Network.ps1"
-                Args = $skipStreamFlag.Trim()
+                Args = $skipStreamFlag
                 Badge = $StsStep1
             }
         }
@@ -805,7 +822,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 2; Title = "Подготовка драйверов GPU (02)"
                 Script = Join-Path $PSScriptRoot "02-Prepare-Drivers.ps1"
-                Args = $(if ($skipStreaming) { "-SkipSunshine" } else { "" })
+                Args = $skipSunFlag
                 Badge = $StsStep2
             }
         }
@@ -813,7 +830,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 3; Title = "Сборка базового VHDX (03)"
                 Script = Join-Path $PSScriptRoot "03-Build-GamingVM.ps1"
-                Args = "-VHDPath '$($baseVhd.Replace("'", "''"))' -ImageIndex $isoIdx -GuestIP '$($guestIp.Replace("'", "''"))'$(if ($skipStreaming) { ' -SkipSunshine' } else { '' })"
+                Args = "-VHDPath '$($baseVhd.Replace("'", "''"))' -ImageIndex $isoIdx -GuestIP '$($guestIp.Replace("'", "''"))' $skipSunFlag"
                 Badge = $StsStep3
             }
         }
@@ -821,7 +838,7 @@ function Build-StepDefinition([int]$stepNum, [bool]$checkOnlyMode = $false) {
             return @{
                 Num = 4; Title = "Создание VM '$vmName' (04)"
                 Script = Join-Path $PSScriptRoot "04-Configure-GPU-PV.ps1"
-                Args = "-MasterVHDPath '$($baseVhd.Replace("'", "''"))' -VMName '$($vmName.Replace("'", "''"))' -VHDPath '$($vmVhd.Replace("'", "''"))' -GuestIP '$($guestIp.Replace("'", "''"))' -CPUCount $cpuCnt -MemoryBytes $ramBytes -VRAMUnits $vramUnits$skipSunFlag"
+                Args = "-MasterVHDPath '$($baseVhd.Replace("'", "''"))' -VMName '$($vmName.Replace("'", "''"))' -VHDPath '$($vmVhd.Replace("'", "''"))' -GuestIP '$($guestIp.Replace("'", "''"))' -CPUCount $cpuCnt -MemoryBytes $ramBytes -VRAMUnits $vramUnits $skipSunFlag"
                 Badge = $StsStep4
             }
         }
@@ -1031,9 +1048,7 @@ $ChkSkipStreaming.Add_Checked({ if ($Script:UiInitialized) { Invoke-Diagnostics 
 $ChkSkipStreaming.Add_Unchecked({ if ($Script:UiInitialized) { Invoke-Diagnostics } })
 
 $window.Add_Loaded({
-    if (Test-Path (Join-Path $RepoRoot "staging\guest_setup\no_sunshine.flag")) {
-        $ChkSkipStreaming.IsChecked = $true
-    }
+    $ChkSkipStreaming.IsChecked = $true
     $Script:UiInitialized = $true
     Invoke-Diagnostics
 })

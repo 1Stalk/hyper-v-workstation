@@ -1,11 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    Prepares and stages host NVIDIA drivers, Virtual Display Driver, Sunshine, and Anti-VM HWID Spoofing tools.
+    Prepares and stages host GPU drivers (AMD, NVIDIA, Intel), Virtual Display Driver, Sunshine, and Anti-VM HWID Spoofing tools.
 .DESCRIPTION
-    Extracts active NVIDIA host driver packages (DriverStore, System32, SysWOW64),
-    configures Virtual Display Driver with 1024x768 @ 60Hz default, stages new desktop tools
-    (Chrome, RealVNC, Winhance, WinRAR), Volumeid64, and HWID audit/spoofing scripts ready for
-    offline injection into VM VHDX. AntiOS is completely removed and superseded.
+    Detects active partitionable host GPU driver packages (DriverStore, System32, SysWOW64),
+    configures Virtual Display Driver with 1024x768 @ 60Hz default, stages desktop tools,
+    Volumeid64, and HWID audit/spoofing scripts ready for offline injection into VM VHDX.
 #>
 
 [CmdletBinding()]
@@ -13,7 +12,7 @@ param(
     [string]$StagingRoot = "",
     [string]$DesktopToolsSource = "",
     [Alias("SkipStreaming")]
-    [switch]$SkipSunshine
+    [switch]$SkipSunshine = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,39 +41,351 @@ Write-Host "=== Staging GPU-PV Drivers and Guest Packages ===" -ForegroundColor 
 $driverStaging = Join-Path $StagingRoot "drivers"
 $guestSetupStaging = Join-Path $StagingRoot "guest_setup"
 
+if (Test-Path $driverStaging) {
+    Write-Host "[*] Cleaning previous staged driver files..." -ForegroundColor DarkGray
+    Remove-Item -Path $driverStaging -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 New-Item -ItemType Directory -Path "$driverStaging\HostDriverStore\FileRepository" -Force | Out-Null
 New-Item -ItemType Directory -Path "$driverStaging\System32" -Force | Out-Null
 New-Item -ItemType Directory -Path "$driverStaging\SysWOW64" -Force | Out-Null
 New-Item -ItemType Directory -Path $guestSetupStaging -Force | Out-Null
 
-# 1. Locate NVIDIA DriverStore repositories on host
-Write-Host "[+] Scanning DriverStore for NVIDIA display drivers..." -ForegroundColor Cyan
-$nvRepos = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "nv_disp*"
-if (-not $nvRepos) {
-    throw "No NVIDIA display driver found in DriverStore\FileRepository!"
+function Get-InfSystemFiles {
+    param([string]$InfPath)
+    $lines = Get-Content -LiteralPath $InfPath -ErrorAction Stop
+    $sections = @{}
+    $cur = ""
+    foreach ($raw in $lines) {
+        $line = ($raw -replace ';.*$', '').Trim()
+        if (-not $line) { continue }
+        if ($line -match '^\[([^\]]+)\]$') {
+            $cur = $Matches[1].Trim()
+            if (-not $sections.ContainsKey($cur)) {
+                $sections[$cur] = New-Object System.Collections.Generic.List[string]
+            }
+        } elseif ($cur) {
+            $sections[$cur].Add($line)
+        }
+    }
+
+    $destDirs = @{}
+    $defaultDir = ""
+    if ($sections.ContainsKey('DestinationDirs')) {
+        foreach ($l in $sections['DestinationDirs']) {
+            if ($l -match '^([^=]+?)\s*=\s*(.+)$') {
+                $k = $Matches[1].Trim()
+                $v = $Matches[2].Trim()
+                if ($k -ieq 'DefaultDestDir') { $defaultDir = $v } else { $destDirs[$k] = $v }
+            }
+        }
+    }
+
+    $copySecs = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $directCopyFiles = New-Object System.Collections.Generic.List[string]
+    foreach ($kv in $sections.GetEnumerator()) {
+        foreach ($l in $kv.Value) {
+            if ($l -match '^CopyFiles\s*=\s*(.+)$') {
+                foreach ($part in ($Matches[1] -split ',')) {
+                    $p = $part.Trim()
+                    if (-not $p) { continue }
+                    if ($p.StartsWith("@")) {
+                        $directFile = $p.Substring(1).Trim()
+                        if ($directFile) { $directCopyFiles.Add($directFile) }
+                    } else {
+                        [void]$copySecs.Add($p)
+                    }
+                }
+            }
+        }
+    }
+
+    $sys32 = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $syswow = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    if ($directCopyFiles.Count -gt 0 -and $defaultDir) {
+        $defParts = @($defaultDir -split ',' | ForEach-Object { $_.Trim() })
+        $defId = $defParts[0]
+        $defSub = if ($defParts.Count -gt 1) { $defParts[1] } else { "" }
+        if ($defId -eq '11') {
+            $pref = if ($defSub) { "$defSub\" } else { "" }
+            foreach ($df in $directCopyFiles) { [void]$sys32.Add("$pref$df") }
+        } elseif ($defId -eq '16425' -or ($defId -eq '10' -and $defSub -imatch '^SysWOW64(\\|$)?')) {
+            $rest = if ($defId -eq '10') { $defSub -ireplace '^SysWOW64\\?', '' } else { $defSub }
+            $pref = if ($rest) { "$rest\" } else { "" }
+            foreach ($df in $directCopyFiles) { [void]$syswow.Add("$pref$df") }
+        }
+    }
+    foreach ($secName in $copySecs) {
+        if (-not $sections.ContainsKey($secName)) { continue }
+        $dirSpec = if ($destDirs.ContainsKey($secName)) { $destDirs[$secName] } else { $defaultDir }
+        if (-not $dirSpec) { continue }
+        $parts = @($dirSpec -split ',' | ForEach-Object { $_.Trim() })
+        $dirId = $parts[0]
+        $sub = if ($parts.Count -gt 1) { $parts[1] } else { "" }
+
+        $targetSet = $null
+        $relPrefix = ""
+        if ($dirId -eq '11') {
+            $targetSet = $sys32
+            if ($sub) { $relPrefix = "$sub\" }
+        } elseif ($dirId -eq '16425' -or ($dirId -eq '10' -and $sub -imatch '^SysWOW64(\\|$)?')) {
+            $targetSet = $syswow
+            if ($dirId -eq '10') {
+                $rest = $sub -ireplace '^SysWOW64\\?', ''
+                if ($rest) { $relPrefix = "$rest\" }
+            } elseif ($sub) {
+                $relPrefix = "$sub\"
+            }
+        }
+        if ($null -eq $targetSet) { continue }
+
+        foreach ($fl in $sections[$secName]) {
+            $fn = ($fl -split ',')[0].Trim()
+            if ($fn) { [void]$targetSet.Add("$relPrefix$fn") }
+        }
+    }
+
+    [PSCustomObject]@{
+        System32 = $sys32
+        SysWOW64 = $syswow
+    }
 }
 
-foreach ($repo in $nvRepos) {
-    Write-Host "[+] Staging DriverStore repository: $($repo.Name)" -ForegroundColor Green
-    $dest = Join-Path "$driverStaging\HostDriverStore\FileRepository" $repo.Name
-    Copy-Item -Path $repo.FullName -Destination $dest -Recurse -Force
+# 1. Detect active physical / partitionable GPU(s) on host
+Write-Host "[+] Detecting host GPU(s) for GPU-PV driver extraction..." -ForegroundColor Cyan
+$gpuDevices = New-Object System.Collections.Generic.List[object]
+$seenInstanceIds = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+
+$partGpus = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue
+foreach ($pg in $partGpus) {
+    if ($pg.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
+        $instId = $Matches[1].Replace('#', '\')
+        $pnp = Get-PnpDevice -InstanceId $instId -ErrorAction SilentlyContinue
+        if ($pnp -and $seenInstanceIds.Add($pnp.InstanceId)) {
+            $gpuDevices.Add($pnp)
+        }
+    }
 }
 
-# 2. Copy System32 NVIDIA files
-Write-Host "[+] Staging System32 NVIDIA libraries (nv*.*)..." -ForegroundColor Cyan
-$sys32NvFiles = Get-ChildItem "C:\Windows\System32\nv*.*" -File -ErrorAction SilentlyContinue
-foreach ($f in $sys32NvFiles) {
-    Copy-Item -Path $f.FullName -Destination "$driverStaging\System32\$($f.Name)" -Force
+if ($gpuDevices.Count -eq 0) {
+    $displayPnp = Get-PnpDevice -Class Display -Status OK -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'PCI\*' -and
+        $_.FriendlyName -notmatch 'Microsoft Basic Display|Hyper-V|Virtual Display|MttVDD|Parsec|LuminonCore'
+    }
+    foreach ($pnp in $displayPnp) {
+        if ($seenInstanceIds.Add($pnp.InstanceId)) {
+            $gpuDevices.Add($pnp)
+        }
+    }
 }
-Write-Host "    Staged $($sys32NvFiles.Count) System32 files." -ForegroundColor Gray
 
-# 3. Copy SysWOW64 NVIDIA files
-Write-Host "[+] Staging SysWOW64 NVIDIA libraries (nv*.*)..." -ForegroundColor Cyan
-$syswowNvFiles = Get-ChildItem "C:\Windows\SysWOW64\nv*.*" -File -ErrorAction SilentlyContinue
-foreach ($f in $syswowNvFiles) {
-    Copy-Item -Path $f.FullName -Destination "$driverStaging\SysWOW64\$($f.Name)" -Force
+if ($gpuDevices.Count -eq 0) {
+    throw "No physical GPU display adapter found on host!"
 }
-Write-Host "    Staged $($syswowNvFiles.Count) SysWOW64 files." -ForegroundColor Gray
+
+$onlineDrivers = $null
+try {
+    $onlineDrivers = Get-WindowsDriver -Online -ErrorAction Stop
+} catch {
+    Write-Warning "Get-WindowsDriver failed ($($_.Exception.Message)); falling back to DriverStore scan."
+}
+
+$driverRepoDirs = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+$driverInfPaths = New-Object System.Collections.Generic.List[string]
+$detectedGpuNames = New-Object System.Collections.Generic.List[string]
+$detectedVendors = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+
+function Add-DriverPackageByInfName([string]$infPublishedOrName) {
+    if ([string]::IsNullOrWhiteSpace($infPublishedOrName)) { return }
+    $infFileName = [System.IO.Path]::GetFileName($infPublishedOrName)
+    if ($onlineDrivers) {
+        $match = $onlineDrivers | Where-Object {
+            $_.Driver -ieq $infFileName -or
+            ($_.OriginalFileName -and [System.IO.Path]::GetFileName($_.OriginalFileName) -ieq $infFileName)
+        } | Select-Object -First 1
+        if ($match -and $match.OriginalFileName -and (Test-Path -LiteralPath $match.OriginalFileName)) {
+            $repoDir = Split-Path -Path $match.OriginalFileName -Parent
+            $repoName = Split-Path -Path $repoDir -Leaf
+            if (-not $driverRepoDirs.ContainsKey($repoName)) {
+                $driverRepoDirs[$repoName] = $repoDir
+                $driverInfPaths.Add($match.OriginalFileName)
+            }
+            return
+        }
+    }
+
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($infFileName)
+    $fallbackDirs = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "${stem}.inf_*" -ErrorAction SilentlyContinue
+    foreach ($fd in $fallbackDirs) {
+        if (-not $driverRepoDirs.ContainsKey($fd.Name)) {
+            $driverRepoDirs[$fd.Name] = $fd.FullName
+            $infFile = Get-ChildItem -Path $fd.FullName -Filter "*.inf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($infFile) { $driverInfPaths.Add($infFile.FullName) }
+        }
+    }
+}
+
+foreach ($gpuDev in $gpuDevices) {
+    $gpuName = $gpuDev.FriendlyName
+    $detectedGpuNames.Add($gpuName)
+    $prov = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverProvider -ErrorAction SilentlyContinue).Data
+    $ver = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
+    $infPathProp = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
+
+    if ($prov -match 'AMD|Advanced Micro Devices' -or $gpuName -match 'AMD|Radeon') {
+        [void]$detectedVendors.Add("AMD")
+    } elseif ($prov -match 'NVIDIA' -or $gpuName -match 'NVIDIA|GeForce|Quadro|RTX|GTX') {
+        [void]$detectedVendors.Add("NVIDIA")
+    } elseif ($prov -match 'Intel' -or $gpuName -match 'Intel') {
+        [void]$detectedVendors.Add("Intel")
+    } else {
+        [void]$detectedVendors.Add($(if ($prov) { $prov } else { "Unknown" }))
+    }
+
+    Write-Host "    -> Active GPU: $gpuName (Driver: $ver, INF: $infPathProp, Provider: $prov)" -ForegroundColor Gray
+    Add-DriverPackageByInfName $infPathProp
+
+    # Include software component child drivers (e.g. AMDOCL, AMDWIN, NVIDIA components)
+    $childrenProp = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_Children -ErrorAction SilentlyContinue).Data
+    foreach ($childId in $childrenProp) {
+        if ($childId -like 'SWD\DRIVERENUM\*') {
+            $childDev = Get-PnpDevice -InstanceId $childId -ErrorAction SilentlyContinue
+            if ($childDev) {
+                $childInf = ($childDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
+                if ($childInf) {
+                    Write-Host "    -> Component: $($childDev.FriendlyName) ($childInf)" -ForegroundColor DarkGray
+                    Add-DriverPackageByInfName $childInf
+                }
+            }
+        }
+    }
+}
+
+# Fallback: parse VideoController InstalledDisplayDrivers if DriverStore mapping missed main package
+if ($driverRepoDirs.Count -eq 0) {
+    $vcs = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
+    foreach ($vc in $vcs) {
+        if ($vc.InstalledDisplayDrivers) {
+            foreach ($entry in ($vc.InstalledDisplayDrivers -split ',')) {
+                $trimmed = $entry.Trim()
+                if ($trimmed -match '(?i)\\DriverStore\\FileRepository\\([^\\]+)') {
+                    $pkgName = $Matches[1]
+                    $pkgPath = Join-Path "C:\Windows\System32\DriverStore\FileRepository" $pkgName
+                    if ((Test-Path $pkgPath) -and (-not $driverRepoDirs.ContainsKey($pkgName))) {
+                        $driverRepoDirs[$pkgName] = $pkgPath
+                        $infFile = Get-ChildItem -Path $pkgPath -Filter "*.inf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($infFile) { $driverInfPaths.Add($infFile.FullName) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+if ($driverRepoDirs.Count -eq 0) {
+    throw "Failed to locate active GPU driver package(s) in DriverStore\FileRepository!"
+}
+
+foreach ($kv in $driverRepoDirs.GetEnumerator()) {
+    Write-Host "[+] Staging DriverStore repository: $($kv.Key)" -ForegroundColor Green
+    $dest = Join-Path "$driverStaging\HostDriverStore\FileRepository" $kv.Key
+    Copy-Item -Path $kv.Value -Destination $dest -Recurse -Force
+}
+
+# 2 & 3. Collect and copy System32 & SysWOW64 driver files from INF directives + vendor wildcard safety net
+$sys32RelFiles = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+$syswowRelFiles = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+
+foreach ($infFull in $driverInfPaths) {
+    try {
+        $parsed = Get-InfSystemFiles -InfPath $infFull
+        foreach ($f in $parsed.System32) { [void]$sys32RelFiles.Add($f) }
+        foreach ($f in $parsed.SysWOW64) { [void]$syswowRelFiles.Add($f) }
+    } catch {
+        Write-Warning "Failed to parse INF '$infFull': $($_.Exception.Message)"
+    }
+}
+
+function Copy-StagedSystemFile([string]$sourceRoot, [string]$destRoot, [string]$relPath) {
+    $src = Join-Path $sourceRoot $relPath
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        $dst = Join-Path $destRoot $relPath
+        $dstDir = Split-Path -Path $dst -Parent
+        if (-not (Test-Path -LiteralPath $dstDir)) {
+            New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        return $true
+    }
+    return $false
+}
+
+$sys32Count = 0
+foreach ($rel in $sys32RelFiles) {
+    if (Copy-StagedSystemFile "C:\Windows\System32" "$driverStaging\System32" $rel) { $sys32Count++ }
+}
+
+$syswowCount = 0
+foreach ($rel in $syswowRelFiles) {
+    if (Copy-StagedSystemFile "C:\Windows\SysWOW64" "$driverStaging\SysWOW64" $rel) { $syswowCount++ }
+}
+
+# Vendor wildcard safety net (ensures all NVIDIA nv*.* or AMD amd*/ati*/amf* runtime libraries are included)
+if ($detectedVendors.Contains("NVIDIA")) {
+    foreach ($f in (Get-ChildItem "C:\Windows\System32\nv*.*" -File -ErrorAction SilentlyContinue)) {
+        if (-not $sys32RelFiles.Contains($f.Name)) {
+            Copy-Item -LiteralPath $f.FullName -Destination "$driverStaging\System32\$($f.Name)" -Force
+            $sys32Count++
+        }
+    }
+    foreach ($f in (Get-ChildItem "C:\Windows\SysWOW64\nv*.*" -File -ErrorAction SilentlyContinue)) {
+        if (-not $syswowRelFiles.Contains($f.Name)) {
+            Copy-Item -LiteralPath $f.FullName -Destination "$driverStaging\SysWOW64\$($f.Name)" -Force
+            $syswowCount++
+        }
+    }
+}
+
+if ($detectedVendors.Contains("AMD")) {
+    foreach ($f in (Get-ChildItem "C:\Windows\System32" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(amd|ati|amf)' })) {
+        if (-not $sys32RelFiles.Contains($f.Name)) {
+            Copy-Item -LiteralPath $f.FullName -Destination "$driverStaging\System32\$($f.Name)" -Force
+            $sys32Count++
+        }
+    }
+    foreach ($f in (Get-ChildItem "C:\Windows\SysWOW64" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(amd|ati|amf)' })) {
+        if (-not $syswowRelFiles.Contains($f.Name)) {
+            Copy-Item -LiteralPath $f.FullName -Destination "$driverStaging\SysWOW64\$($f.Name)" -Force
+            $syswowCount++
+        }
+    }
+}
+
+# Stage MSVC 140 runtime DLLs if present on host (required by AMD OpenCL/HIP/ADLX/vulkaninfo/clinfo on fresh Win11 guest)
+$vcRuntimeDlls = @(
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll"
+)
+foreach ($rtDll in $vcRuntimeDlls) {
+    if (-not $sys32RelFiles.Contains($rtDll) -and (Copy-StagedSystemFile "C:\Windows\System32" "$driverStaging\System32" $rtDll)) {
+        $sys32Count++
+    }
+    if (-not $syswowRelFiles.Contains($rtDll) -and (Copy-StagedSystemFile "C:\Windows\SysWOW64" "$driverStaging\SysWOW64" $rtDll)) {
+        $syswowCount++
+    }
+}
+
+Write-Host "[+] Staged $sys32Count System32 file(s) and $syswowCount SysWOW64 file(s)." -ForegroundColor Cyan
+
+# Write gpu_info.json metadata
+$gpuMeta = [PSCustomObject]@{
+    Gpus         = @($detectedGpuNames)
+    Vendors      = @($detectedVendors)
+    DriverStores = @($driverRepoDirs.Keys)
+    StagedAt     = (Get-Date).ToString("o")
+}
+$gpuMeta | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $driverStaging "gpu_info.json") -Encoding UTF8
 
 # 4. Configure Virtual Display Driver with 1024x768 60Hz default
 Write-Host "[+] Configuring Virtual Display Driver (1024x768 @ 60Hz default)..." -ForegroundColor Cyan
@@ -135,11 +446,11 @@ $nefconTarget = Join-Path $guestSetupStaging "nefcon"
 New-Item -ItemType Directory -Path $nefconTarget -Force | Out-Null
 Copy-Item -Path "$nefconSource\*" -Destination $nefconTarget -Recurse -Force
 
-# 6. Copy Sunshine MSI to guest setup (unless -SkipSunshine)
+# 6. Copy Sunshine MSI to guest setup (disabled by default; pass -SkipSunshine:$false to include)
 $noSunshineFlag = Join-Path $guestSetupStaging "no_sunshine.flag"
 $stagedSunshineMsi = Join-Path $guestSetupStaging "sunshine.msi"
 if ($SkipSunshine) {
-    Write-Host "[*] Skipping Sunshine installer staging (-SkipSunshine)." -ForegroundColor DarkGray
+    Write-Host "[*] Skipping Sunshine installer staging (disabled by default; pass -SkipSunshine:`$false to enable)." -ForegroundColor DarkGray
     Remove-Item -Path $stagedSunshineMsi -Force -ErrorAction SilentlyContinue
     Set-Content -Path $noSunshineFlag -Value "1" -Encoding ASCII
 } else {
@@ -224,24 +535,53 @@ if (Test-Path "C:\Setup\vmname.txt") {
     }
 }
 
-# 1. Install VDD Driver Certificates
+# 1. Install VDD Driver Certificates (use -f so TrustedPublisher store is created during SetupComplete)
 Write-Host "[+] Installing VDD Certificates..."
-if (Test-Path "C:\Setup\VDD\Virtual_Display_Driver.cer") {
-    certutil -addstore "Root" "C:\Setup\VDD\Virtual_Display_Driver.cer"
-    certutil -addstore "TrustedPublisher" "C:\Setup\VDD\Virtual_Display_Driver.cer"
+$vddCer = "C:\Setup\VDD\Virtual_Display_Driver.cer"
+if (Test-Path $vddCer) {
+    & certutil.exe -f -addstore "Root" $vddCer
+    & certutil.exe -f -addstore "TrustedPublisher" $vddCer
+    try {
+        Import-Certificate -FilePath $vddCer -CertStoreLocation "Cert:\LocalMachine\Root" -ErrorAction SilentlyContinue | Out-Null
+        Import-Certificate -FilePath $vddCer -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
 }
 
-# 2. Install VDD Device using NefCon
-Write-Host "[+] Installing Virtual Display Driver Device..."
-$nefcon = "C:\Setup\nefcon\x64\nefconw.exe"
-if (Test-Path $nefcon) {
-    & $nefcon install "C:\Setup\VDD\MttVDD.inf" "Root\MttVDD"
-    Start-Sleep -Seconds 5
-}
-
-# Copy vdd_settings.xml to standard locations
+# Copy vdd_settings.xml before installing/starting MttVDD
 New-Item -ItemType Directory -Path "C:\VirtualDisplayDriver" -Force -ErrorAction SilentlyContinue | Out-Null
 Copy-Item -Path "C:\Setup\VDD\vdd_settings.xml" -Destination "C:\VirtualDisplayDriver\vdd_settings.xml" -Force -ErrorAction SilentlyContinue
+
+# 2. Install VDD Device using NefCon (self-healing & idempotent: remove broken/duplicate nodes, ensure single healthy node)
+Write-Host "[+] Installing Virtual Display Driver Device..."
+$vddDevices = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+    $_.InstanceId -like "ROOT\DISPLAY\*" -or
+    $_.FriendlyName -like "*Virtual Display*" -or
+    ($_.HardwareID -and ($_.HardwareID -contains "Root\MttVDD"))
+})
+$healthyVdd = @($vddDevices | Where-Object { $_.Status -eq 'OK' -and $_.Problem -eq 'CM_PROB_NONE' })
+$brokenVdd = @($vddDevices | Where-Object { $_.Status -ne 'OK' -or $_.Problem -ne 'CM_PROB_NONE' })
+
+foreach ($bad in $brokenVdd) {
+    Write-Host "[!] Removing broken VDD node $($bad.InstanceId) (Status=$($bad.Status), Problem=$($bad.Problem))..."
+    & pnputil.exe /remove-device "$($bad.InstanceId)" 2>&1 | Out-Null
+}
+if ($healthyVdd.Count -gt 1) {
+    foreach ($extra in ($healthyVdd | Select-Object -Skip 1)) {
+        Write-Host "[!] Removing duplicate VDD node $($extra.InstanceId)..."
+        & pnputil.exe /remove-device "$($extra.InstanceId)" 2>&1 | Out-Null
+    }
+    $healthyVdd = @($healthyVdd | Select-Object -First 1)
+}
+
+if ($healthyVdd.Count -ge 1) {
+    Write-Host "[*] Virtual Display Driver already installed and healthy ($($healthyVdd[0].InstanceId))."
+} else {
+    $nefcon = "C:\Setup\nefcon\x64\nefconw.exe"
+    if (Test-Path $nefcon) {
+        & $nefcon install "C:\Setup\VDD\MttVDD.inf" "Root\MttVDD"
+        Start-Sleep -Seconds 5
+    }
+}
 
 # 3-5. Install & Configure Sunshine (skipped if C:\Setup\no_sunshine.flag exists or installer absent)
 $sunshineMsi = "C:\Setup\sunshine.msi"
@@ -282,18 +622,30 @@ if (Test-Path "C:\Setup\ip.txt") {
     $ip = (Get-Content "C:\Setup\ip.txt").Trim()
 }
 
-$netAdapter = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -or $_.HardwareInterface } | Select-Object -First 1
+$allAdapters = Get-NetAdapter -ErrorAction SilentlyContinue
+$internetNic = $allAdapters | Where-Object { $_.MacAddress -like "00-15-5D*" -or $_.Name -like "*Internet*" } | Select-Object -First 1
+$netAdapter = $allAdapters | Where-Object {
+    ($_.Status -eq 'Up' -or $_.HardwareInterface) -and
+    (-not $internetNic -or $_.ifIndex -ne $internetNic.ifIndex)
+} | Select-Object -First 1
+if (-not $netAdapter -and $allAdapters) {
+    $netAdapter = $allAdapters | Select-Object -First 1
+}
 if ($netAdapter) {
     Enable-NetAdapter -Name $netAdapter.Name -Confirm:$false -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
-    & netsh interface ipv4 set address name="$($netAdapter.Name)" static $ip 255.255.255.0 192.168.100.1 1
-    & netsh interface ipv4 set dns name="$($netAdapter.Name)" static 9.9.9.9 primary
-    & netsh interface ipv4 add dns name="$($netAdapter.Name)" 149.112.112.112 index=2
+    if ($internetNic -and $internetNic.Status -eq 'Up') {
+        & netsh interface ipv4 set address name="$($netAdapter.Name)" static $ip 255.255.255.0 none
+    } else {
+        & netsh interface ipv4 set address name="$($netAdapter.Name)" static $ip 255.255.255.0 192.168.100.1 1
+        & netsh interface ipv4 set dns name="$($netAdapter.Name)" static 9.9.9.9 primary
+        & netsh interface ipv4 add dns name="$($netAdapter.Name)" 149.112.112.112 index=2
+    }
     Set-NetIPInterface -InterfaceIndex $netAdapter.ifIndex -Dhcp Disabled -ErrorAction SilentlyContinue
-    Write-Host "[+] Configured IP: $ip"
+    Write-Host "[+] Configured IP: $ip on $($netAdapter.Name)"
 }
 
-# Register network watchdog task
+# Register network watchdog task and run immediately
 try {
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Setup\ensure_static_ip.ps1"
     $triggerBoot = New-ScheduledTaskTrigger -AtStartup
@@ -301,6 +653,9 @@ try {
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskName "Ensure-GamingNetwork" -Action $action -Trigger @($triggerBoot, $triggerRepeat) -Principal $taskPrincipal -Force -ErrorAction SilentlyContinue | Out-Null
     Write-Host "[+] Registered Ensure-GamingNetwork scheduled task"
+    if (Test-Path "C:\Setup\ensure_static_ip.ps1") {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Setup\ensure_static_ip.ps1"
+    }
 } catch {
     Write-Warning "Could not register network watchdog task: $_"
 }
@@ -355,16 +710,26 @@ foreach ($dupDir in $userDesktops) {
     }
 }
 
-# 10. VolumeID Randomization
+# 10. VolumeID Randomization (once per MachineGuid so SetupComplete + RunOnce doesn't run twice)
 $volExe = "C:\Setup\Volumeid64.exe"
 if (Test-Path $volExe) {
     try {
-        $chars = "0123456789ABCDEF".ToCharArray()
-        $h1 = -join ($chars | Get-Random -Count 4)
-        $h2 = -join ($chars | Get-Random -Count 4)
-        $newVol = "$h1-$h2"
-        Write-Host "[+] Randomizing C: Volume ID to $newVol..."
-        & $volExe /accepteula C: $newVol 2>&1 | Out-Null
+        $curMachineGuid = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name "MachineGuid" -ErrorAction SilentlyContinue).MachineGuid
+        $volMarker = "C:\Setup\volid_guid.txt"
+        $prevGuid = if (Test-Path $volMarker) { (Get-Content $volMarker -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+        if ($curMachineGuid -and $prevGuid -eq $curMachineGuid) {
+            Write-Host "[*] Volume ID already randomized for MachineGuid $curMachineGuid; skipping duplicate run."
+        } else {
+            $chars = "0123456789ABCDEF".ToCharArray()
+            $h1 = -join ($chars | Get-Random -Count 4)
+            $h2 = -join ($chars | Get-Random -Count 4)
+            $newVol = "$h1-$h2"
+            Write-Host "[+] Randomizing C: Volume ID to $newVol..."
+            & $volExe /accepteula C: $newVol 2>&1 | Out-Null
+            if ($curMachineGuid) {
+                Set-Content -Path $volMarker -Value $curMachineGuid -Encoding ASCII -ErrorAction SilentlyContinue
+            }
+        }
     } catch {
         Write-Warning "Volumeid execution notice: $_"
     }
@@ -434,16 +799,23 @@ if (-not (Test-Path "C:\Setup\debloat_done.flag")) {
     # Clean up any remaining Copilot / Store / Bing / OneDriveSync / Xbox AppX packages
     $leftoverPatterns = @("*Copilot*", "*WindowsStore*", "*StorePurchaseApp*", "*BingNews*", "*BingSearch*", "*BingWeather*", "*OneDriveSync*", "*Xbox*", "*GamingApp*", "*Clipchamp*", "*DevHome*", "*OutlookForWindows*", "*MSTeams*", "*YourPhone*")
     Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
-        $name = $_.Name
-        $leftoverPatterns | Where-Object { $name -like $_ }
+        $pkg = $_
+        (-not $pkg.NonRemovable) -and (-not $pkg.IsFramework) -and ($leftoverPatterns | Where-Object { $pkg.Name -like $_ })
     } | ForEach-Object {
-        Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue | Out-Null
+        try {
+            Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
     }
 
     Set-Content -Path "C:\Setup\debloat_done.flag" -Value "1" -Encoding ASCII
 }
 
-# 12. Ensure Gamer AutoLogon (prevents Windows 11 OOBE defaultuser0 fallback hang)
+# 12. Allow local PowerShell scripts (Verify-HWID.ps1 / Guest-HyperV-CleanID.ps1) & ensure Gamer AutoLogon
+try {
+    if ((Get-ExecutionPolicy -Scope LocalMachine) -notin @('RemoteSigned', 'Unrestricted', 'Bypass')) {
+        Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine -Force -ErrorAction SilentlyContinue 2>$null
+    }
+} catch {}
 Write-Host "[+] Ensuring Gamer AutoLogon configuration..."
 $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
 if (Test-Path $winlogonPath) {

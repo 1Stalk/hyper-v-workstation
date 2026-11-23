@@ -20,15 +20,12 @@ param(
     [uint64]$VRAMUnits = 250000000,
     [string]$DesktopToolsSource = "",
     [Alias("SkipStreaming")]
-    [switch]$SkipSunshine
+    [switch]$SkipSunshine = $true
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
-if (-not $PSBoundParameters.ContainsKey('SkipSunshine') -and (Test-Path (Join-Path $RepoRoot "staging\guest_setup\no_sunshine.flag"))) {
-    $SkipSunshine = $true
-}
 if ([string]::IsNullOrWhiteSpace($DesktopToolsSource)) {
     $defaultSoftwareDir = Join-Path $RepoRoot "software\desktop"
     if (Test-Path $defaultSoftwareDir) {
@@ -162,8 +159,12 @@ try {
         Write-Host "    -> Sunshine installation disabled for $VMName (-SkipSunshine)" -ForegroundColor DarkGray
         Remove-Item -Path "$setupDir\sunshine.msi" -Force -ErrorAction SilentlyContinue
         Set-Content -Path "$setupDir\no_sunshine.flag" -Value "1" -Encoding ASCII
-    } elseif ($PSBoundParameters.ContainsKey('SkipSunshine')) {
+    } else {
         Remove-Item -Path "$setupDir\no_sunshine.flag" -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path "$setupDir\sunshine.msi")) {
+            $sunSrc = @((Join-Path $RepoRoot "staging\guest_setup\sunshine.msi"), (Join-Path $RepoRoot "staging\sunshine.msi")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($sunSrc) { Copy-Item -Path $sunSrc -Destination "$setupDir\sunshine.msi" -Force -ErrorAction SilentlyContinue }
+        }
     }
     $verifySrc = Join-Path $PSScriptRoot "guest\Verify-HWID.ps1"
     if (Test-Path $verifySrc) {
@@ -172,6 +173,14 @@ try {
     $cleanIdSrc = Join-Path $PSScriptRoot "guest\Guest-HyperV-CleanID.ps1"
     if (Test-Path $cleanIdSrc) {
         Copy-Item -Path $cleanIdSrc -Destination "$setupDir\Guest-HyperV-CleanID.ps1" -Force -ErrorAction SilentlyContinue
+    }
+    $guestInitSrc = Join-Path $RepoRoot "staging\guest_setup\install_guest_tools.ps1"
+    if (Test-Path $guestInitSrc) {
+        Copy-Item -Path $guestInitSrc -Destination "$setupDir\install_guest_tools.ps1" -Force -ErrorAction SilentlyContinue
+    }
+    $watchdogSrc = Join-Path $PSScriptRoot "guest\ensure_static_ip.ps1"
+    if (Test-Path $watchdogSrc) {
+        Copy-Item -Path $watchdogSrc -Destination "$setupDir\ensure_static_ip.ps1" -Force -ErrorAction SilentlyContinue
     }
 
     # Unique MachineGuid and SQM MachineId in offline SOFTWARE hive
@@ -210,9 +219,9 @@ try {
             if (-not (Test-Path $compKey)) { New-Item -Path $compKey -Force -ErrorAction SilentlyContinue | Out-Null }
             Set-ItemProperty -Path $compKey -Name "ComputerName" -Value $VMName -Force -ErrorAction SilentlyContinue
 
+            # ActiveComputerName must remain a kernel-managed volatile key; remove if persisted offline
             $activeKey = "HKLM:\VM1_SYSTEM\ControlSet001\Control\ComputerName\ActiveComputerName"
-            if (-not (Test-Path $activeKey)) { New-Item -Path $activeKey -Force -ErrorAction SilentlyContinue | Out-Null }
-            Set-ItemProperty -Path $activeKey -Name "ComputerName" -Value $VMName -Force -ErrorAction SilentlyContinue
+            if (Test-Path $activeKey) { Remove-Item -Path $activeKey -Recurse -Force -ErrorAction SilentlyContinue }
 
             $tcpKey = "HKLM:\VM1_SYSTEM\ControlSet001\Services\Tcpip\Parameters"
             if (-not (Test-Path $tcpKey)) { New-Item -Path $tcpKey -Force -ErrorAction SilentlyContinue | Out-Null }
@@ -289,7 +298,9 @@ if ($defaultSwitch) {
     Write-Host "[+] Attaching secondary network adapter connected to 'Default Switch' for Internet..." -ForegroundColor Green
     Add-VMNetworkAdapter -VMName $VMName -SwitchName "Default Switch" -Name "Internet" -ErrorAction SilentlyContinue | Out-Null
 }
-Enable-VMIntegrationService -VMName $VMName -Name "Guest Service Interface" -ErrorAction SilentlyContinue | Out-Null
+Get-VMIntegrationService -VMName $VMName -ErrorAction SilentlyContinue | Where-Object {
+    $_.Id -like '*6c09bb55-d683-4da0-8931-c9bf705f6480*' -or $_.Name -eq 'Guest Service Interface'
+} | Enable-VMIntegrationService -ErrorAction SilentlyContinue | Out-Null
 
 # 7. Hardware Randomization: SMBIOS via Hyper-V WMI v2
 Write-Host "[+] Applying SMBIOS hardware randomization via WMI v2..." -ForegroundColor Green
@@ -305,25 +316,31 @@ try {
     $newAssetTag      = "AT-" + (Get-RandomAlphaNum 8)
     $newBiosGuid      = [guid]::NewGuid().ToString().ToUpper()
 
-    $wmiNamespace = "root\virtualization\v2"
-    $cs = Get-WmiObject -Namespace $wmiNamespace -Class Msvm_ComputerSystem -Filter "ElementName = '$VMName'"
+    Add-Type -AssemblyName System.Management -ErrorAction SilentlyContinue
+    $wmiScope = New-Object System.Management.ManagementScope("\\.\root\virtualization\v2")
+    $wmiScope.Connect()
+    $escapedVmName = $VMName.Replace("'", "''")
+    $csSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_ComputerSystem WHERE ElementName = '$escapedVmName'")))
+    $cs = $csSearcher.Get() | Select-Object -First 1
     if ($cs) {
-        $vssd = Get-WmiObject -Namespace $wmiNamespace -Class Msvm_VirtualSystemSettingData | Where-Object { $_.ElementName -eq $VMName -and $_.InstanceID -like "*$($cs.Name)*" }
+        $vssdSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_VirtualSystemSettingData WHERE ElementName = '$escapedVmName'")))
+        $vssd = $vssdSearcher.Get() | Where-Object { $_["InstanceID"] -like "*$($cs['Name'])*" } | Select-Object -First 1
         if ($vssd) {
-            $vssd['BIOSSerialNumber']      = $newBiosSerial
-            $vssd['BaseBoardSerialNumber'] = $newBoardSerial
-            $vssd['ChassisSerialNumber']   = $newChassisSerial
-            $vssd['ChassisAssetTag']       = $newAssetTag
-            $vssd['BIOSGUID']              = "{$newBiosGuid}"
+            $vssd["BIOSSerialNumber"]      = $newBiosSerial
+            $vssd["BaseBoardSerialNumber"] = $newBoardSerial
+            $vssd["ChassisSerialNumber"]   = $newChassisSerial
+            $vssd["ChassisAssetTag"]       = $newAssetTag
+            $vssd["BIOSGUID"]              = "{$newBiosGuid}"
 
-            $vmms = Get-WmiObject -Namespace $wmiNamespace -Class Msvm_VirtualSystemManagementService
+            $vmmsSearcher = New-Object System.Management.ManagementObjectSearcher($wmiScope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_VirtualSystemManagementService")))
+            $vmms = $vmmsSearcher.Get() | Select-Object -First 1
             $methodParams = $vmms.GetMethodParameters("ModifySystemSettings")
             $methodParams["SystemSettings"] = $vssd.GetText([System.Management.TextFormat]::CimDtd20)
             $res = $vmms.InvokeMethod("ModifySystemSettings", $methodParams, $null)
-            if ($res.ReturnValue -eq 0 -or $res.ReturnValue -eq 4096) {
+            if ($res["ReturnValue"] -eq 0 -or $res["ReturnValue"] -eq 4096) {
                 Write-Host "    -> SMBIOS Serial: $newBiosSerial, Board: $newBoardSerial, UUID: {$newBiosGuid}" -ForegroundColor Gray
             } else {
-                Write-Warning "    [!] SMBIOS WMI returned: $($res.ReturnValue)"
+                Write-Warning "    [!] SMBIOS WMI returned: $($res['ReturnValue'])"
             }
         }
     }
@@ -346,21 +363,40 @@ if ($gamingNic) {
 
 # 9. Attach GPU Partition Adapter
 if ($VRAMUnits -gt 0) {
-    Write-Host "[+] Allocating GPU-PV Partition ($VRAMUnits units VRAM)..." -ForegroundColor Green
-    Add-VMGpuPartitionAdapter -VMName $VMName
+    $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $partGpu) {
+        throw "No partitionable GPU found on host (Get-VMHostPartitionableGpu returned empty)."
+    }
+
+    $vramCap = if ($partGpu.MaxPartitionVRAM -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
+    $computeCap = if ($partGpu.MaxPartitionCompute -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
+    $decodeCap = if ($partGpu.MaxPartitionDecode -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
+    $encodeMax = if ($partGpu.MaxPartitionEncode -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+
+    $vramAlloc = [uint64][math]::Min($VRAMUnits, $vramCap)
+    $computeAlloc = [uint64][math]::Min($VRAMUnits, $computeCap)
+    $decodeAlloc = [uint64][math]::Min($VRAMUnits, $decodeCap)
+    $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
+
+    Write-Host "[+] Allocating GPU-PV Partition ($vramAlloc units VRAM on $($partGpu.Name))..." -ForegroundColor Green
+    if ($partGpu.Name) {
+        Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $partGpu.Name
+    } else {
+        Add-VMGpuPartitionAdapter -VMName $VMName
+    }
     Set-VMGpuPartitionAdapter -VMName $VMName `
         -MinPartitionVRAM 1 `
-        -MaxPartitionVRAM $VRAMUnits `
-        -OptimalPartitionVRAM $VRAMUnits `
+        -MaxPartitionVRAM $vramAlloc `
+        -OptimalPartitionVRAM $vramAlloc `
         -MinPartitionCompute 1 `
-        -MaxPartitionCompute $VRAMUnits `
-        -OptimalPartitionCompute $VRAMUnits `
+        -MaxPartitionCompute $computeAlloc `
+        -OptimalPartitionCompute $computeAlloc `
         -MinPartitionDecode 1 `
-        -MaxPartitionDecode $VRAMUnits `
-        -OptimalPartitionDecode $VRAMUnits `
-        -MinPartitionEncode 1 `
-        -MaxPartitionEncode 18446744073709551615 `
-        -OptimalPartitionEncode 18446744073709551615
+        -MaxPartitionDecode $decodeAlloc `
+        -OptimalPartitionDecode $decodeAlloc `
+        -MinPartitionEncode $encodeMin `
+        -MaxPartitionEncode $encodeMax `
+        -OptimalPartitionEncode $encodeMax
 } else {
     Write-Host "[*] GPU-PV Partition skipped (0 VRAM requested)." -ForegroundColor DarkGray
 }

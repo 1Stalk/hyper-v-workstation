@@ -108,17 +108,30 @@ public partial class VmSettingsDialog : FluentWindow
 
     private void PopulateVramOptions()
     {
-        var presets = new (int Mb, string Label)[]
+        var hostVram = _consoleVm.HostInfo.GpuVramMb > 0 ? _consoleVm.HostInfo.GpuVramMb : 4096;
+        var fractions = new (double Ratio, string UnitLabel, string Note)[]
         {
-            (0, "0 MB (Без GPU адаптера)"),
-            (256, "256 MB VRAM (62.5M единиц • 1/16 GPU)"),
-            (512, "512 MB VRAM (125M единиц • 1/8 GPU)"),
-            (1024, "1024 MB VRAM (250M единиц • По умолчанию)"),
-            (1536, "1536 MB VRAM (375M единиц • 3/8 GPU)"),
-            (2048, "2048 MB VRAM (500M единиц • 1/2 GPU)"),
-            (3072, "3072 MB VRAM (750M единиц • 3/4 GPU)"),
-            (4096, "4096 MB VRAM (1000M единиц • Полный GPU)")
+            (1.0 / 16.0, "62.5M", "1/16 GPU"),
+            (1.0 / 8.0,  "125M",  "1/8 GPU"),
+            (1.0 / 4.0,  "250M",  "1/4 GPU"),
+            (3.0 / 8.0,  "375M",  "3/8 GPU"),
+            (1.0 / 2.0,  "500M",  "1/2 GPU"),
+            (3.0 / 4.0,  "750M",  "3/4 GPU"),
+            (1.0,        "1000M", "Полный GPU")
         };
+
+        var presets = new List<(int Mb, string Label)>
+        {
+            (0, "0 MB (Без GPU адаптера)")
+        };
+
+        var seenMb = new HashSet<int> { 0 };
+        foreach (var (ratio, unitLabel, note) in fractions)
+        {
+            var mb = (int)Math.Round(hostVram * ratio);
+            if (mb <= 0 || !seenMb.Add(mb)) continue;
+            presets.Add((mb, $"{mb} MB VRAM ({unitLabel} единиц • {note})"));
+        }
 
         var matched = false;
         foreach (var (mb, label) in presets)

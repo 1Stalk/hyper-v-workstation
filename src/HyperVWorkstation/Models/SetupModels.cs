@@ -25,7 +25,10 @@ public sealed record SystemDiagnosticsReport(
     bool DriversReady,
     bool BaseVhdReady,
     bool FirstVmReady,
-    string ToolsBadgeLabel);
+    string ToolsBadgeLabel,
+    bool IsAmdGpu = false,
+    int HostGpuVramMb = 4096,
+    ulong TotalPartitionUnits = 1_000_000_000UL);
 
 public enum PipelineStepStatus
 {

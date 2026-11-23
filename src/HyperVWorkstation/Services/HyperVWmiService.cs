@@ -1,6 +1,7 @@
 using System.Management;
 using System.Text.RegularExpressions;
 using HyperVWorkstation.Models;
+using Microsoft.Win32;
 
 namespace HyperVWorkstation.Services;
 
@@ -13,7 +14,10 @@ public sealed partial class HyperVWmiService
     [GeneratedRegex(@"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")]
     private static partial Regex GuidRegex();
 
+    private sealed record GpuCapacityCache(int VramMb, ulong TotalUnits);
+
     private readonly ProxyConfigService _proxyConfig;
+    private volatile GpuCapacityCache? _cachedGpuCapacity;
 
     public HyperVWmiService(ProxyConfigService proxyConfig)
     {
@@ -104,6 +108,7 @@ public sealed partial class HyperVWmiService
             }, vmsByGuid);
 
             // 5. GPU-PV Partition VRAM
+            var (hostVramMb, totalPartitionUnits) = GetOrDetectHostGpuCapacity(scope);
             var vramMbByGuid = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             try
             {
@@ -112,7 +117,7 @@ public sealed partial class HyperVWmiService
                     if (obj["MaxPartitionVRAM"] is not null)
                     {
                         var maxUnits = Convert.ToUInt64(obj["MaxPartitionVRAM"]);
-                        vramMbByGuid[vmGuid] = ProxyQuickParser.CalculateVramMb(maxUnits);
+                        vramMbByGuid[vmGuid] = ProxyQuickParser.CalculateVramMb(maxUnits, hostVramMb, totalPartitionUnits);
                     }
                 }, vmsByGuid);
             }
@@ -350,6 +355,7 @@ public sealed partial class HyperVWmiService
             var totalRamGb = 16.0;
             var gpuName = "GPU-PV Adapter";
             var gpuVramMb = 4096;
+            var totalPartitionUnits = 1_000_000_000UL;
 
             try
             {
@@ -393,47 +399,222 @@ public sealed partial class HyperVWmiService
                     }
                 }
 
-                using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT Name, AdapterRAM FROM Win32_VideoController")))
-                using (var res = s.Get())
+                var detectedGpu = DetectHostPhysicalGpu(scope);
+                if (!string.IsNullOrWhiteSpace(detectedGpu.GpuName))
                 {
-                    string? fallbackGpu = null;
-                    foreach (ManagementObject obj in res)
-                    {
-                        using (obj)
-                        {
-                            var name = obj["Name"]?.ToString()?.Trim();
-                            if (string.IsNullOrWhiteSpace(name)) continue;
-
-                            fallbackGpu ??= name;
-                            if (name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
-                            {
-                                gpuName = name;
-                                if (obj["AdapterRAM"] is not null)
-                                {
-                                    var bytes = Convert.ToUInt64(obj["AdapterRAM"]);
-                                    if (bytes >= 512UL * 1024 * 1024)
-                                    {
-                                        gpuVramMb = (int)Math.Round(bytes / (1024.0 * 1024.0));
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    if (gpuName == "GPU-PV Adapter" && !string.IsNullOrWhiteSpace(fallbackGpu))
-                    {
-                        gpuName = fallbackGpu;
-                    }
+                    gpuName = detectedGpu.GpuName;
                 }
+                gpuVramMb = detectedGpu.VramMb;
+                totalPartitionUnits = detectedGpu.TotalPartitionUnits;
+                _cachedGpuCapacity = new GpuCapacityCache(gpuVramMb, totalPartitionUnits);
             }
             catch
             {
                 // Keep defaults
             }
 
-            return new HostHardwareInfo(cpuName, logicalCores, totalRamGb, gpuName, gpuVramMb);
+            return new HostHardwareInfo(cpuName, logicalCores, totalRamGb, gpuName, gpuVramMb, totalPartitionUnits);
         }, cancellationToken);
+    }
+
+    private (int VramMb, ulong TotalUnits) GetOrDetectHostGpuCapacity(ManagementScope? existingHyperVScope = null)
+    {
+        if (_cachedGpuCapacity is { } cached)
+        {
+            return (cached.VramMb, cached.TotalUnits);
+        }
+
+        try
+        {
+            var cimScope = new ManagementScope(CimScopePath);
+            cimScope.Connect();
+            var info = DetectHostPhysicalGpu(cimScope, existingHyperVScope);
+            _cachedGpuCapacity = new GpuCapacityCache(info.VramMb, info.TotalPartitionUnits);
+            return (info.VramMb, info.TotalPartitionUnits);
+        }
+        catch
+        {
+            return (4096, 1_000_000_000UL);
+        }
+    }
+
+    private static (string GpuName, int VramMb, ulong TotalPartitionUnits) DetectHostPhysicalGpu(
+        ManagementScope cimScope,
+        ManagementScope? existingHyperVScope = null)
+    {
+        string? partPnpId = null;
+        ulong totalPartitionUnits = 1_000_000_000UL;
+
+        try
+        {
+            var hvScope = existingHyperVScope ?? new ManagementScope(HyperVScopePath);
+            if (existingHyperVScope is null) hvScope.Connect();
+
+            using var pgSearcher = new ManagementObjectSearcher(hvScope, new ObjectQuery("SELECT Name, MaxPartitionVRAM FROM Msvm_PartitionableGpu"));
+            using var pgResults = pgSearcher.Get();
+            foreach (ManagementObject obj in pgResults)
+            {
+                using (obj)
+                {
+                    var name = obj["Name"]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        var m = Regex.Match(name, @"^\\\\\?\\(PCI#[^#]+#[^#]+)#\{", RegexOptions.IgnoreCase);
+                        if (m.Success)
+                        {
+                            partPnpId = m.Groups[1].Value.Replace('#', '\\');
+                        }
+                    }
+                    if (obj["MaxPartitionVRAM"] is not null)
+                    {
+                        var max = Convert.ToUInt64(obj["MaxPartitionVRAM"]);
+                        if (max > 0) totalPartitionUnits = max;
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore if Hyper-V GPU-PV class unavailable
+        }
+
+        var selectedName = string.Empty;
+        var selectedVramMb = 4096;
+        ulong? fallbackAdapterRam = null;
+
+        using (var s = new ManagementObjectSearcher(cimScope, new ObjectQuery("SELECT Name, AdapterRAM, PNPDeviceID FROM Win32_VideoController")))
+        using (var res = s.Get())
+        {
+            var candidates = new List<(string Name, string PnpId, ulong? AdapterRam)>();
+            foreach (ManagementObject obj in res)
+            {
+                using (obj)
+                {
+                    var name = obj["Name"]?.ToString()?.Trim();
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    var pnpId = obj["PNPDeviceID"]?.ToString()?.Trim() ?? string.Empty;
+                    ulong? adapterRam = obj["AdapterRAM"] is not null ? Convert.ToUInt64(obj["AdapterRAM"]) : null;
+                    candidates.Add((name, pnpId, adapterRam));
+                }
+            }
+
+            var physical = candidates
+                .Where(c => c.PnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase)
+                            && !c.Name.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase)
+                            && !c.Name.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
+                            && !c.Name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase)
+                            && !c.Name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var chosen = (!string.IsNullOrWhiteSpace(partPnpId)
+                ? physical.FirstOrDefault(c => string.Equals(c.PnpId, partPnpId, StringComparison.OrdinalIgnoreCase))
+                : default);
+
+            if (string.IsNullOrWhiteSpace(chosen.Name))
+            {
+                chosen = physical.FirstOrDefault(c =>
+                             c.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)
+                             || c.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase)
+                             || c.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
+                             || c.Name.Contains("GeForce", StringComparison.OrdinalIgnoreCase))
+                         is { Name: not null } discrete
+                    ? discrete
+                    : physical.FirstOrDefault();
+            }
+
+            if (string.IsNullOrWhiteSpace(chosen.Name))
+            {
+                chosen = candidates.FirstOrDefault();
+            }
+
+            if (!string.IsNullOrWhiteSpace(chosen.Name))
+            {
+                selectedName = chosen.Name;
+                fallbackAdapterRam = chosen.AdapterRam;
+            }
+        }
+
+        // Read 64-bit HardwareInformation.qwMemorySize from Display class registry for >4GB GPUs (e.g., 8GB RX 580)
+        var regBytes = TryReadGpuMemoryBytesFromRegistry(selectedName, partPnpId);
+        if (regBytes is >= 256UL * 1024 * 1024)
+        {
+            var mb = (int)Math.Round(regBytes.Value / (1024.0 * 1024.0));
+            selectedVramMb = (mb >= 4090 && mb <= 4096) ? 4096 : mb;
+        }
+        else if (fallbackAdapterRam is >= 256UL * 1024 * 1024)
+        {
+            var mb = (int)Math.Round(fallbackAdapterRam.Value / (1024.0 * 1024.0));
+            selectedVramMb = (mb >= 4090 && mb <= 4096) ? 4096 : mb;
+        }
+
+        return (selectedName, selectedVramMb, totalPartitionUnits);
+    }
+
+    private static ulong? TryReadGpuMemoryBytesFromRegistry(string gpuName, string? pnpId)
+    {
+        try
+        {
+            const string displayClassPath = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            using var classKey = Registry.LocalMachine.OpenSubKey(displayClassPath);
+            if (classKey is null) return null;
+
+            foreach (var subName in classKey.GetSubKeyNames())
+            {
+                if (!Regex.IsMatch(subName, @"^\d{4}$")) continue;
+                using var sub = classKey.OpenSubKey(subName);
+                if (sub is null) continue;
+
+                var desc = sub.GetValue("DriverDesc")?.ToString();
+                var matchId = sub.GetValue("MatchingDeviceId")?.ToString();
+                var matches = (!string.IsNullOrWhiteSpace(gpuName) && string.Equals(desc, gpuName, StringComparison.OrdinalIgnoreCase))
+                              || (!string.IsNullOrWhiteSpace(pnpId) && !string.IsNullOrWhiteSpace(matchId)
+                                  && pnpId.StartsWith(matchId, StringComparison.OrdinalIgnoreCase));
+                if (!matches) continue;
+
+                if (TryConvertRegistryBytes(sub.GetValue("HardwareInformation.qwMemorySize"), out var qw) && qw >= 256UL * 1024 * 1024)
+                {
+                    return qw;
+                }
+                if (TryConvertRegistryBytes(sub.GetValue("HardwareInformation.MemorySize"), out var mem) && mem >= 256UL * 1024 * 1024)
+                {
+                    return mem;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore registry read failures
+        }
+        return null;
+    }
+
+    private static bool TryConvertRegistryBytes(object? raw, out ulong bytes)
+    {
+        bytes = 0;
+        switch (raw)
+        {
+            case long l when l > 0:
+                bytes = (ulong)l;
+                return true;
+            case ulong ul when ul > 0:
+                bytes = ul;
+                return true;
+            case int i when i > 0:
+                bytes = (ulong)i;
+                return true;
+            case uint ui when ui > 0:
+                bytes = ui;
+                return true;
+            case byte[] buf when buf.Length >= 8:
+                bytes = BitConverter.ToUInt64(buf, 0);
+                return true;
+            case byte[] buf when buf.Length >= 4:
+                bytes = BitConverter.ToUInt32(buf, 0);
+                return true;
+            default:
+                return false;
+        }
     }
 
     public Task<bool> CheckSwitchExistsAsync(string switchName, CancellationToken cancellationToken = default)

@@ -29,6 +29,11 @@ try {
 
 try {
 
+$hostCpuLabel = ((Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).Name -replace '\s+', ' ').Trim()
+if (-not $hostCpuLabel) { $hostCpuLabel = "Hyper-V Host CPU" }
+$hostGpuVc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -like 'PCI\*' -and $_.Name -notmatch 'Microsoft Basic|Hyper-V|Virtual Display|MttVDD' } | Select-Object -First 1
+$hostGpuLabel = if ($hostGpuVc -and $hostGpuVc.Name) { $hostGpuVc.Name.Trim() } else { "GPU-PV Adapter" }
+
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -147,6 +152,8 @@ try {
                             <MenuItem Name="CtxRandomizeHWID" Header="🎲 Спуфинг HWID..."/>
                             <Separator Background="#3f3f46"/>
                             <MenuItem Name="CtxOpenStream" Header="🖥️ Открыть окно (Moonlight)"/>
+                            <Separator Background="#3f3f46"/>
+                            <MenuItem Name="CtxDeleteVM" Header="🗑️ Удалить VM..." Foreground="#f87171"/>
                         </ContextMenu>
                     </ListBox.ContextMenu>
                     <ListBox.ItemTemplate>
@@ -211,11 +218,12 @@ try {
             <WrapPanel Grid.Row="1" Margin="0,0,0,16">
                 <Button Name="BtnStartVM" Content="▶ Запустить VM" Style="{StaticResource SuccessButton}" Width="130"/>
                 <Button Name="BtnStopVM" Content="⏹ Остановить" Style="{StaticResource DangerButton}" Width="120"/>
-                <Button Name="BtnOpenStream" Content="🖥️ Открыть окно (Moonlight)" Style="{StaticResource PrimaryButton}" Padding="16,7"/>
+                <Button Name="BtnVMConnect" Content="🖥️ Консоль (vmconnect)" Style="{StaticResource PrimaryButton}"/>
+                <Button Name="BtnOpenRDP" Content="🖵 RDP (mstsc)"/>
+                <Button Name="BtnOpenStream" Content="🎬 Открыть окно (Moonlight)" Padding="14,7"/>
                 <Button Name="BtnPairMoonlight" Content="🔑 Связать Moonlight"/>
                 <Button Name="BtnEditVM" Content="⚙️ Настройки ВМ" Style="{StaticResource PrimaryButton}"/>
                 <Button Name="BtnRandomizeHWID" Content="🎲 Спуфинг HWID"/>
-                <Button Name="BtnVMConnect" Content="⚙️ Hyper-V Manager"/>
             </WrapPanel>
 
             <!-- Detail Cards -->
@@ -274,7 +282,7 @@ try {
                                 <Button Name="BtnEditVRAM" Content="✏️ Изменить" HorizontalAlignment="Right" Padding="6,2" Margin="0" FontSize="10" Background="#27272a" Foreground="#38bdf8" BorderBrush="#3f3f46" BorderThickness="1" Cursor="Hand" ToolTip="Изменить видеопамять GPU-PV"/>
                             </Grid>
                             <TextBlock Grid.Row="1" Name="TxtVRAM" Text="-" FontSize="18" FontWeight="Bold" Foreground="#38bdf8" Margin="0,4,0,0"/>
-                            <TextBlock Grid.Row="2" Text="NVIDIA GTX 1050 Ti" FontSize="10" Foreground="#a1a1aa"/>
+                            <TextBlock Grid.Row="2" Name="TxtHostGpuSub" Text="$hostGpuLabel" FontSize="10" Foreground="#a1a1aa" TextTrimming="CharacterEllipsis"/>
                         </Grid>
                     </Border>
 
@@ -397,7 +405,7 @@ try {
             </Grid>
 
             <!-- Footer -->
-            <TextBlock Grid.Row="3" Text="Hyper-V GPU Partitioning Management Suite • Xeon E5-2696 v3 • GTX 1050 Ti" 
+            <TextBlock Grid.Row="3" Text="Hyper-V GPU Partitioning Management Suite • $hostCpuLabel • $hostGpuLabel" 
                        FontSize="11" Foreground="#52525b" Margin="0,10,0,0" HorizontalAlignment="Center"/>
         </Grid>
     </Grid>
@@ -417,6 +425,7 @@ $BtnOpenStream    = $window.FindName("BtnOpenStream")
 $BtnPairMoonlight = $window.FindName("BtnPairMoonlight")
 $BtnRandomizeHWID = $window.FindName("BtnRandomizeHWID")
 $BtnVMConnect     = $window.FindName("BtnVMConnect")
+$BtnOpenRDP       = $window.FindName("BtnOpenRDP")
 $BtnEditVM        = $window.FindName("BtnEditVM")
 $BtnRenameVM      = $window.FindName("BtnRenameVM")
 $BtnEditCPU       = $window.FindName("BtnEditCPU")
@@ -431,6 +440,7 @@ $CtxEditVM        = $window.FindName("CtxEditVM")
 $CtxRenameVM      = $window.FindName("CtxRenameVM")
 $CtxRandomizeHWID = $window.FindName("CtxRandomizeHWID")
 $CtxOpenStream    = $window.FindName("CtxOpenStream")
+$CtxDeleteVM      = $window.FindName("CtxDeleteVM")
 
 $TxtVMTitle       = $window.FindName("TxtVMTitle")
 $TxtVMSub         = $window.FindName("TxtVMSub")
@@ -461,6 +471,10 @@ $proxyManagerScript = Join-Path $PSScriptRoot "Host-Proxy-Manager.ps1"
 if (Test-Path $proxyManagerScript) {
     . $proxyManagerScript
 }
+
+$hostGpuInfo = if (Get-Command Get-HostGpuPartitionInfo -ErrorAction SilentlyContinue) { Get-HostGpuPartitionInfo } else { [PSCustomObject]@{ VramMb = 4096; TotalUnits = 1000000000 } }
+$Script:HostGpuVramMb = [int]$hostGpuInfo.VramMb
+$Script:HostGpuTotalUnits = [double]$hostGpuInfo.TotalUnits
 
 $MoonlightExe = "C:\Program Files\Moonlight Game Streaming\Moonlight.exe"
 if (-not (Test-Path $MoonlightExe)) {
@@ -579,7 +593,7 @@ function Refresh-VMList {
         $gpu = Get-VMGpuPartitionAdapter -VMName $vm.Name -ErrorAction SilentlyContinue
         $vramMB = "0 MB"
         if ($gpu -and $gpu.MaxPartitionVRAM) {
-            $mb = [math]::Round(($gpu.MaxPartitionVRAM / 1000000000) * 4096)
+            $mb = [math]::Round(($gpu.MaxPartitionVRAM / $Script:HostGpuTotalUnits) * $Script:HostGpuVramMb)
             $vramMB = "${mb} MB VRAM"
         }
 
@@ -883,7 +897,7 @@ function Show-PairMoonlightDialog {
 function Show-CloneVMDialog {
     param([string]$defaultName, [string]$defaultIp)
     try {
-        $defaultSkipSunshine = Test-Path (Join-Path (Split-Path $PSScriptRoot -Parent) "staging\guest_setup\no_sunshine.flag")
+        $defaultSkipSunshine = $true
         $chkCheckedAttr = if ($defaultSkipSunshine) { "True" } else { "False" }
 
         [xml]$cloneXaml = @"
@@ -1099,7 +1113,7 @@ function Show-VMSettingsDialog {
         $gpu = Get-VMGpuPartitionAdapter -VMName $targetVMName -ErrorAction SilentlyContinue
         $curVRAMMB = 0
         if ($gpu -and $gpu.MaxPartitionVRAM) {
-            $curVRAMMB = [math]::Round(($gpu.MaxPartitionVRAM / 1000000000) * 4096)
+            $curVRAMMB = [math]::Round(($gpu.MaxPartitionVRAM / $Script:HostGpuTotalUnits) * $Script:HostGpuVramMb)
         }
 
         $curIP = Get-VMIPAddress $targetVMName
@@ -1197,7 +1211,7 @@ function Show-VMSettingsDialog {
                 <ComboBoxItem Content="32 ядра" Tag="32"/>
                 <ComboBoxItem Content="36 ядер (Максимум хоста)" Tag="36"/>
             </ComboBox>
-            <TextBlock Text="Виртуальные процессоры Xeon E5-2696 v3 с поддержкой VT-x/EPT" FontSize="11" Foreground="#71717a"/>
+            <TextBlock Text="Виртуальные процессоры ($hostCpuLabel) с поддержкой VT-x/EPT" FontSize="11" Foreground="#71717a"/>
         </StackPanel>
 
         <!-- Field 3: RAM Memory -->
@@ -1220,17 +1234,8 @@ function Show-VMSettingsDialog {
 
         <!-- Field 4: GPU-PV Video Memory -->
         <StackPanel Grid.Row="5" Margin="0,0,0,10">
-            <TextBlock Text="GPU-PV Видеопамять (NVIDIA GTX 1050 Ti):" FontWeight="SemiBold" Foreground="#e4e4e7"/>
-            <ComboBox Name="CmbDlgVRAM">
-                <ComboBoxItem Content="0 MB (Без GPU адаптера)" Tag="0"/>
-                <ComboBoxItem Content="256 MB VRAM (62.5M единиц • 1/16 GPU)" Tag="256"/>
-                <ComboBoxItem Content="512 MB VRAM (125M единиц • 1/8 GPU)" Tag="512"/>
-                <ComboBoxItem Content="1024 MB VRAM (250M единиц • По умолчанию)" Tag="1024"/>
-                <ComboBoxItem Content="1536 MB VRAM (375M единиц • 3/8 GPU)" Tag="1536"/>
-                <ComboBoxItem Content="2048 MB VRAM (500M единиц • 1/2 GPU)" Tag="2048"/>
-                <ComboBoxItem Content="3072 MB VRAM (750M единиц • 3/4 GPU)" Tag="3072"/>
-                <ComboBoxItem Content="4096 MB VRAM (1000M единиц • Полный GPU)" Tag="4096"/>
-            </ComboBox>
+            <TextBlock Text="GPU-PV Видеопамять ($hostGpuLabel):" FontWeight="SemiBold" Foreground="#e4e4e7"/>
+            <ComboBox Name="CmbDlgVRAM"/>
             <TextBlock Text="Аппаратное деление видеопамяти через Hyper-V GPU Partitioning" FontSize="11" Foreground="#71717a"/>
         </StackPanel>
 
@@ -1326,7 +1331,26 @@ function Show-VMSettingsDialog {
             $CmbDlgRAM.SelectedIndex = $idx
         }
 
-        # Initialize VRAM selection
+        # Initialize VRAM selection dynamically based on host GPU VRAM
+        $vramPresets = @(
+            @{ Mb = 0; Label = "0 MB (Без GPU адаптера)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb / 16.0); Label = "$([int][math]::Round($Script:HostGpuVramMb / 16.0)) MB VRAM (62.5M единиц • 1/16 GPU)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb / 8.0);  Label = "$([int][math]::Round($Script:HostGpuVramMb / 8.0)) MB VRAM (125M единиц • 1/8 GPU)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb / 4.0);  Label = "$([int][math]::Round($Script:HostGpuVramMb / 4.0)) MB VRAM (250M единиц • 1/4 GPU)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb * 3.0 / 8.0); Label = "$([int][math]::Round($Script:HostGpuVramMb * 3.0 / 8.0)) MB VRAM (375M единиц • 3/8 GPU)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb / 2.0);  Label = "$([int][math]::Round($Script:HostGpuVramMb / 2.0)) MB VRAM (500M единиц • 1/2 GPU)" },
+            @{ Mb = [int][math]::Round($Script:HostGpuVramMb * 3.0 / 4.0); Label = "$([int][math]::Round($Script:HostGpuVramMb * 3.0 / 4.0)) MB VRAM (750M единиц • 3/4 GPU)" },
+            @{ Mb = $Script:HostGpuVramMb; Label = "$($Script:HostGpuVramMb) MB VRAM (1000M единиц • Полный GPU)" }
+        )
+        $seenVram = @{}
+        foreach ($vp in $vramPresets) {
+            if ($seenVram.ContainsKey($vp.Mb)) { continue }
+            $seenVram[$vp.Mb] = $true
+            $vItem = New-Object System.Windows.Controls.ComboBoxItem
+            $vItem.Content = $vp.Label
+            $vItem.Tag = $vp.Mb
+            [void]$CmbDlgVRAM.Items.Add($vItem)
+        }
         $vramMatched = $false
         for ($i = 0; $i -lt $CmbDlgVRAM.Items.Count; $i++) {
             if ([int]$CmbDlgVRAM.Items[$i].Tag -eq $curVRAMMB) {
@@ -2175,6 +2199,23 @@ $BtnVMConnect.Add_Click({
     }
 })
 
+if ($BtnOpenRDP) {
+    $BtnOpenRDP.Add_Click({
+        try {
+            $sel = $ListVMs.SelectedItem
+            if (-not $sel) {
+                [System.Windows.MessageBox]::Show("Выберите виртуальную машину для подключения по RDP.", "RDP", "OK", "Information")
+                return
+            }
+            $guestIp = if ($sel.IP -and $sel.IP -ne "1" -and $sel.IP -ne "-" -and $sel.IP.Length -gt 6) { $sel.IP } else { Get-VMIPAddress $sel.Name }
+            Write-ConsoleLog "Запуск RDP (mstsc) к $($sel.Name) ($guestIp)..."
+            Start-Process "mstsc.exe" -ArgumentList "/v:$guestIp"
+        } catch {
+            Write-ConsoleLog "[!] Ошибка запуска RDP: $($_.Exception.Message)"
+        }
+    })
+}
+
 $BtnRandomizeHWID.Add_Click({
     try {
         $sel = $ListVMs.SelectedItem
@@ -2330,6 +2371,28 @@ if ($CtxOpenStream) {
     $CtxOpenStream.Add_Click({
         $sel = $ListVMs.SelectedItem
         if ($sel) { $BtnOpenStream.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) }
+    })
+}
+if ($CtxDeleteVM) {
+    $CtxDeleteVM.Add_Click({
+        try {
+            $sel = $ListVMs.SelectedItem
+            if (-not $sel) { return }
+            $vmName = $sel.Name
+            $confirmMsg = "Полностью удалить виртуальную машину '$vmName'?`n`nБудут удалены конфигурация ВМ в Hyper-V, её виртуальный диск (.vhdx) и запись в proxy-profiles.json. Базовый диск Gaming-Base.vhdx затронут не будет."
+            $ans = [System.Windows.MessageBox]::Show($confirmMsg, "Удаление виртуальной машины", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+            if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
+
+            Write-ConsoleLog "Удаление виртуальной машины '$vmName'..."
+            Remove-GamingVM -VMName $vmName -DeleteDiskFiles -ForceStop | Out-Null
+            Write-ConsoleLog "Виртуальная машина '$vmName' успешно удалена."
+            Refresh-VMList
+            Refresh-ProxyProfilesUI
+            Update-SelectedVMDetails -ForceControlsUpdate $true
+        } catch {
+            Write-ConsoleLog "[!] Ошибка удаления ВМ: $($_.Exception.Message)"
+            [System.Windows.MessageBox]::Show("Ошибка удаления ВМ:`n$($_.Exception.Message)", "Ошибка", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error)
+        }
     })
 }
 
@@ -2530,8 +2593,7 @@ $window.Add_Loaded({
 
 # Initial Load
 Write-ConsoleLog "Запуск консоли Hyper-V Workstation..."
-Write-ConsoleLog "Хостовая система: Xeon E5-2696 v3 • GTX 1050 Ti (4GB VRAM)"
-Write-ConsoleLog "Выделение на VM: 1024 MB VRAM (250,000,000 единиц GPU-PV)"
+Write-ConsoleLog "Хостовая система: $hostCpuLabel • $hostGpuLabel ($($Script:HostGpuVramMb) MB VRAM)"
 Write-ConsoleLog "Разрешение по умолчанию: 1024x768 @ 60 FPS"
 
 Refresh-ProxyProfilesUI
