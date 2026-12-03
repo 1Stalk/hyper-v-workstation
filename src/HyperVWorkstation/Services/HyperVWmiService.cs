@@ -1,9 +1,18 @@
+using System.Diagnostics.Eventing.Reader;
+using System.IO;
 using System.Management;
+using System.Text;
 using System.Text.RegularExpressions;
 using HyperVWorkstation.Models;
 using Microsoft.Win32;
 
 namespace HyperVWorkstation.Services;
+
+public sealed record VmStartPreflightResult(
+    bool NeedsGpuRepair,
+    IReadOnlyList<string> OrphanedInstanceIds,
+    int HealthyGpuCount,
+    string? BlockingReason);
 
 public sealed partial class HyperVWmiService
 {
@@ -14,6 +23,12 @@ public sealed partial class HyperVWmiService
     [GeneratedRegex(@"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")]
     private static partial Regex GuidRegex();
 
+    [GeneratedRegex(@"\\\\\?\\PCI#VEN_[^""\x00]+GPUPARAV", RegexOptions.IgnoreCase)]
+    private static partial Regex GpuParavPathRegex();
+
+    [GeneratedRegex(@"99dcd00c-fbd6-42d3-9dfd-1b5ad7058f61.{0,40}?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex VmcxGpuAdapterGuidRegex();
+
     private sealed record GpuCapacityCache(int VramMb, ulong TotalUnits);
 
     private readonly ProxyConfigService _proxyConfig;
@@ -23,6 +38,8 @@ public sealed partial class HyperVWmiService
     {
         _proxyConfig = proxyConfig;
     }
+
+    public void InvalidateGpuCapacityCache() => _cachedGpuCapacity = null;
 
     public Task<IReadOnlyList<VmSnapshot>> GetClusterVmsAsync(CancellationToken cancellationToken = default)
     {
@@ -247,6 +264,292 @@ public sealed partial class HyperVWmiService
         }, cancellationToken);
     }
 
+    public Task<VmStartPreflightResult> PrepareOrValidateVmForStartAsync(string vmName, CancellationToken cancellationToken = default)
+    {
+        return Task.Run(() =>
+        {
+            var scope = new ManagementScope(HyperVScopePath);
+            scope.Connect();
+
+            var escapedName = vmName.Replace("\\", "\\\\").Replace("'", "\\'");
+            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery($"SELECT Name, EnabledState FROM Msvm_ComputerSystem WHERE ElementName = '{escapedName}'"));
+            using var results = searcher.Get();
+
+            string? vmGuid = null;
+            ushort rawState = 0;
+            foreach (ManagementObject obj in results)
+            {
+                using (obj)
+                {
+                    var guid = obj["Name"]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(guid) && Guid.TryParse(guid, out _))
+                    {
+                        vmGuid = guid;
+                        rawState = obj["EnabledState"] is ushort u ? u : Convert.ToUInt16(obj["EnabledState"] ?? 0);
+                        break;
+                    }
+                }
+            }
+
+            if (vmGuid is null)
+            {
+                return new VmStartPreflightResult(false, Array.Empty<string>(), 0, $"Виртуальная машина '{vmName}' не найдена в Hyper-V.");
+            }
+
+            // Already running -> nothing to preflight
+            if (MapPowerState(rawState) == VmPowerState.Running)
+            {
+                return new VmStartPreflightResult(false, Array.Empty<string>(), 0, null);
+            }
+
+            // 1. Live partitionable GPUs
+            var liveGpuNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using var pgSearcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT Name FROM Msvm_PartitionableGpu"));
+                using var pgResults = pgSearcher.Get();
+                foreach (ManagementObject obj in pgResults)
+                {
+                    using (obj)
+                    {
+                        var name = obj["Name"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            liveGpuNames.Add(name);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+
+            // 2. VM CPU, RAM, and .vmcx path
+            int vmCpu = 0;
+            double vmRamMb = 0;
+            string? vmcxPath = null;
+            var healthyAdapterGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            var vmPrefix = $"Microsoft:{vmGuid}";
+            using (var cpuS = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT InstanceID, VirtualQuantity FROM Msvm_ProcessorSettingData")))
+            using (var cpuR = cpuS.Get())
+            {
+                foreach (ManagementObject obj in cpuR)
+                {
+                    using (obj)
+                    {
+                        var iid = obj["InstanceID"]?.ToString();
+                        if (iid is not null && iid.StartsWith(vmPrefix + "\\", StringComparison.OrdinalIgnoreCase) && obj["VirtualQuantity"] is not null)
+                        {
+                            vmCpu = Convert.ToInt32(obj["VirtualQuantity"]);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            using (var memS = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT InstanceID, VirtualQuantity FROM Msvm_MemorySettingData")))
+            using (var memR = memS.Get())
+            {
+                foreach (ManagementObject obj in memR)
+                {
+                    using (obj)
+                    {
+                        var iid = obj["InstanceID"]?.ToString();
+                        if (iid is not null && iid.StartsWith(vmPrefix + "\\", StringComparison.OrdinalIgnoreCase) && obj["VirtualQuantity"] is not null)
+                        {
+                            vmRamMb = Convert.ToDouble(obj["VirtualQuantity"]);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            using (var vssdS = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT InstanceID, ConfigurationDataRoot, ConfigurationFile FROM Msvm_VirtualSystemSettingData")))
+            using (var vssdR = vssdS.Get())
+            {
+                foreach (ManagementObject obj in vssdR)
+                {
+                    using (obj)
+                    {
+                        var iid = obj["InstanceID"]?.ToString();
+                        if (!string.Equals(iid, vmPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        var root = obj["ConfigurationDataRoot"]?.ToString();
+                        var file = obj["ConfigurationFile"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(root) && !string.IsNullOrWhiteSpace(file))
+                        {
+                            vmcxPath = Path.Combine(root, file);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            try
+            {
+                using var gpuS = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT InstanceID FROM Msvm_GpuPartitionSettingData"));
+                using var gpuR = gpuS.Get();
+                foreach (ManagementObject obj in gpuR)
+                {
+                    using (obj)
+                    {
+                        var iid = obj["InstanceID"]?.ToString();
+                        if (iid is null || !iid.StartsWith(vmPrefix + "\\", StringComparison.OrdinalIgnoreCase)) continue;
+                        var slash = iid.LastIndexOf('\\');
+                        if (slash > 0 && slash + 1 < iid.Length)
+                        {
+                            healthyAdapterGuids.Add(iid[(slash + 1)..]);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore if GPU-PV class unavailable
+            }
+
+            // 3. Check host CPU & RAM limits
+            var cimScope = new ManagementScope(CimScopePath);
+            cimScope.Connect();
+            var hostCores = Environment.ProcessorCount;
+            double hostTotalRamMb = 0;
+            double hostFreeRamMb = 0;
+
+            using (var csS = new ManagementObjectSearcher(cimScope, new ObjectQuery("SELECT NumberOfLogicalProcessors, TotalPhysicalMemory FROM Win32_ComputerSystem")))
+            using (var csR = csS.Get())
+            {
+                foreach (ManagementObject obj in csR)
+                {
+                    using (obj)
+                    {
+                        if (obj["NumberOfLogicalProcessors"] is not null)
+                        {
+                            hostCores = Convert.ToInt32(obj["NumberOfLogicalProcessors"]);
+                        }
+                        if (obj["TotalPhysicalMemory"] is not null)
+                        {
+                            hostTotalRamMb = Convert.ToDouble(obj["TotalPhysicalMemory"]) / (1024.0 * 1024.0);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            using (var osS = new ManagementObjectSearcher(cimScope, new ObjectQuery("SELECT FreePhysicalMemory FROM Win32_OperatingSystem")))
+            using (var osR = osS.Get())
+            {
+                foreach (ManagementObject obj in osR)
+                {
+                    using (obj)
+                    {
+                        if (obj["FreePhysicalMemory"] is not null)
+                        {
+                            hostFreeRamMb = Convert.ToDouble(obj["FreePhysicalMemory"]) / 1024.0;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (vmCpu > 0 && hostCores > 0 && vmCpu > hostCores)
+            {
+                return new VmStartPreflightResult(false, Array.Empty<string>(), healthyAdapterGuids.Count,
+                    $"На хосте недостаточно потоков CPU: ВМ '{vmName}' настроена на {vmCpu} vCPU, а доступно {hostCores}. Уменьшите количество ядер в Настройках ВМ.");
+            }
+
+            if (vmRamMb > 0 && hostTotalRamMb > 0 && vmRamMb > hostTotalRamMb)
+            {
+                return new VmStartPreflightResult(false, Array.Empty<string>(), healthyAdapterGuids.Count,
+                    $"На хосте недостаточно физической памяти: ВМ '{vmName}' требует {vmRamMb / 1024.0:0.#} ГБ RAM, всего на хосте {hostTotalRamMb / 1024.0:0.#} ГБ.");
+            }
+
+            if (vmRamMb > 0 && hostFreeRamMb > 0 && (hostFreeRamMb + 256.0) < vmRamMb)
+            {
+                return new VmStartPreflightResult(false, Array.Empty<string>(), healthyAdapterGuids.Count,
+                    $"Недостаточно свободной ОЗУ для запуска '{vmName}': требуется {vmRamMb / 1024.0:0.#} ГБ, свободно {hostFreeRamMb / 1024.0:0.#} ГБ. Закройте часть программ или других ВМ.");
+            }
+
+            // 4. Inspect .vmcx for orphaned GPU-PV adapters from previous hardware
+            IReadOnlyList<string> orphanedInstanceIds = Array.Empty<string>();
+            if (!string.IsNullOrWhiteSpace(vmcxPath) && File.Exists(vmcxPath))
+            {
+                try
+                {
+                    using var fs = new FileStream(vmcxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    var bytes = new byte[fs.Length];
+                    var totalRead = 0;
+                    while (totalRead < bytes.Length)
+                    {
+                        var read = fs.Read(bytes, totalRead, bytes.Length - totalRead);
+                        if (read == 0) break;
+                        totalRead += read;
+                    }
+
+                    var orphanedGuids = ExtractOrphanedGpuAdapterGuidsFromVmcx(bytes, liveGpuNames, healthyAdapterGuids);
+                    if (orphanedGuids.Count > 0)
+                    {
+                        var vmGuidUpper = vmGuid.ToUpperInvariant();
+                        orphanedInstanceIds = orphanedGuids.Select(g => $"Microsoft:{vmGuidUpper}\\{g}").ToList();
+                    }
+                }
+                catch
+                {
+                    // Ignore locked/unreadable .vmcx and let Hyper-V proceed
+                }
+            }
+
+            var needsGpuRepair = orphanedInstanceIds.Count > 0;
+            if ((healthyAdapterGuids.Count > 0 || needsGpuRepair) && liveGpuNames.Count == 0)
+            {
+                return new VmStartPreflightResult(needsGpuRepair, orphanedInstanceIds, healthyAdapterGuids.Count,
+                    $"ВМ '{vmName}' настроена с GPU-PV, но на хосте не найден поддерживающий GPU-PV адаптер (Msvm_PartitionableGpu пуст). Проверьте драйвер видеокарты или выберите 0 MB VRAM в Настройках ВМ.");
+            }
+
+            return new VmStartPreflightResult(needsGpuRepair, orphanedInstanceIds, healthyAdapterGuids.Count, null);
+        }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Detects orphaned GPU-PV adapter GUIDs in a Hyper-V .vmcx file whose bound PCI device path no longer exists on the host.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractOrphanedGpuAdapterGuidsFromVmcx(
+        byte[] vmcxBytes,
+        ISet<string> livePartitionableGpuNames,
+        ISet<string> healthyAdapterGuids)
+    {
+        if (vmcxBytes.Length == 0) return Array.Empty<string>();
+
+        var text = Encoding.Unicode.GetString(vmcxBytes);
+        var hasStalePath = false;
+        foreach (Match pathMatch in GpuParavPathRegex().Matches(text))
+        {
+            if (!livePartitionableGpuNames.Contains(pathMatch.Value))
+            {
+                hasStalePath = true;
+                break;
+            }
+        }
+
+        if (!hasStalePath)
+        {
+            return Array.Empty<string>();
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match guidMatch in VmcxGpuAdapterGuidRegex().Matches(text))
+        {
+            var g = guidMatch.Groups[1].Value;
+            if (!healthyAdapterGuids.Contains(g) && seen.Add(g))
+            {
+                result.Add(g);
+            }
+        }
+
+        return result;
+    }
+
     public Task StartVmAsync(string vmName, CancellationToken cancellationToken = default)
         => RequestStateChangeAsync(vmName, requestedState: 2, cancellationToken);
 
@@ -281,6 +584,8 @@ public sealed partial class HyperVWmiService
                 throw new InvalidOperationException($"Виртуальная машина '{vmName}' не найдена в Hyper-V.");
             }
 
+            var vmGuid = targetVm["Name"]?.ToString() ?? string.Empty;
+
             using (targetVm)
             {
                 using var inParams = targetVm.GetMethodParameters("RequestStateChange");
@@ -299,7 +604,7 @@ public sealed partial class HyperVWmiService
                     var jobPath = outParams["Job"]?.ToString();
                     if (!string.IsNullOrWhiteSpace(jobPath))
                     {
-                        await WaitForConcreteJobAsync(scope, jobPath, cancellationToken).ConfigureAwait(false);
+                        await WaitForConcreteJobAsync(scope, jobPath, vmName, vmGuid, cancellationToken).ConfigureAwait(false);
                         return;
                     }
                 }
@@ -315,7 +620,12 @@ public sealed partial class HyperVWmiService
         }, cancellationToken);
     }
 
-    private static async Task WaitForConcreteJobAsync(ManagementScope scope, string jobPath, CancellationToken cancellationToken)
+    private static async Task WaitForConcreteJobAsync(
+        ManagementScope scope,
+        string jobPath,
+        string vmName,
+        string vmGuid,
+        CancellationToken cancellationToken)
     {
         using var job = new ManagementObject(scope, new ManagementPath(jobPath), null);
         for (var i = 0; i < 200; i++)
@@ -335,15 +645,46 @@ public sealed partial class HyperVWmiService
             {
                 var desc = job["ErrorDescription"]?.ToString();
                 var code = job["ErrorCode"]?.ToString();
-                throw new InvalidOperationException(string.IsNullOrWhiteSpace(desc)
+                var baseMessage = string.IsNullOrWhiteSpace(desc)
                     ? $"Задача Hyper-V завершилась с ошибкой (код {code})."
-                    : desc);
+                    : desc;
+
+                if (baseMessage.Contains("0x800705AA", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(code, "32768", StringComparison.Ordinal)
+                    || baseMessage.Contains("ресурсов", StringComparison.OrdinalIgnoreCase))
+                {
+                    var vmmsHint = TryReadRecentVmmsGpuErrorHint();
+                    if (!string.IsNullOrWhiteSpace(vmmsHint))
+                    {
+                        baseMessage = $"{baseMessage}\nПричина Hyper-V: {vmmsHint}";
+                    }
+                }
+
+                throw new InvalidOperationException(baseMessage);
             }
 
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
         }
 
         throw new TimeoutException("Превышено время ожидания смены состояния виртуальной машины.");
+    }
+
+    private static string? TryReadRecentVmmsGpuErrorHint()
+    {
+        try
+        {
+            var query = new EventLogQuery("Microsoft-Windows-Hyper-V-VMMS-Admin", PathType.LogName, "*[System[(EventID=34506) and TimeCreated[timediff(@SystemTime) <= 30000]]]")
+            {
+                ReverseDirection = true
+            };
+            using var reader = new EventLogReader(query);
+            using var record = reader.ReadEvent();
+            return record?.FormatDescription()?.Trim();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public Task<HostHardwareInfo> GetHostHardwareInfoAsync(CancellationToken cancellationToken = default)
@@ -438,12 +779,78 @@ public sealed partial class HyperVWmiService
         }
     }
 
+    public sealed record VideoControllerCandidate(string Name, string PnpId, ulong? AdapterRam);
+    public sealed record PartitionableGpuCandidate(string PnpId, ulong MaxPartitionVram);
+
+    public static (VideoControllerCandidate? Controller, ulong TotalPartitionUnits) SelectPreferredPhysicalGpu(
+        IReadOnlyList<VideoControllerCandidate> allControllers,
+        IReadOnlyList<PartitionableGpuCandidate> partitionableGpus)
+    {
+        var physical = allControllers
+            .Where(c => c.PnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("Parsec", StringComparison.OrdinalIgnoreCase)
+                        && !c.Name.Contains("LuminonCore", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        static int ScoreController(string name)
+        {
+            if (name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("GeForce", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("RTX", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("GTX", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Radeon Pro", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Arc", StringComparison.OrdinalIgnoreCase))
+            {
+                return 100;
+            }
+            if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Radeon", StringComparison.OrdinalIgnoreCase))
+            {
+                return 50;
+            }
+            return 10;
+        }
+
+        if (partitionableGpus.Count > 0)
+        {
+            VideoControllerCandidate? bestMatched = null;
+            ulong bestUnits = 1_000_000_000UL;
+            var bestScore = -1;
+
+            foreach (var pg in partitionableGpus)
+            {
+                var match = physical.FirstOrDefault(c => string.Equals(c.PnpId, pg.PnpId, StringComparison.OrdinalIgnoreCase));
+                var score = match is not null ? ScoreController(match.Name) + 1000 : (pg.PnpId.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase) || pg.PnpId.Contains("VEN_1002", StringComparison.OrdinalIgnoreCase) ? 50 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestMatched = match;
+                    bestUnits = pg.MaxPartitionVram > 0 ? pg.MaxPartitionVram : 1_000_000_000UL;
+                }
+            }
+
+            if (bestMatched is not null)
+            {
+                return (bestMatched, bestUnits);
+            }
+        }
+
+        var fallback = physical.OrderByDescending(c => ScoreController(c.Name)).FirstOrDefault()
+                       ?? allControllers.FirstOrDefault();
+        var fallbackUnits = partitionableGpus.FirstOrDefault(p => p.MaxPartitionVram > 0)?.MaxPartitionVram ?? 1_000_000_000UL;
+        return (fallback, fallbackUnits);
+    }
+
     private static (string GpuName, int VramMb, ulong TotalPartitionUnits) DetectHostPhysicalGpu(
         ManagementScope cimScope,
         ManagementScope? existingHyperVScope = null)
     {
-        string? partPnpId = null;
-        ulong totalPartitionUnits = 1_000_000_000UL;
+        var partGpus = new List<PartitionableGpuCandidate>();
 
         try
         {
@@ -457,20 +864,17 @@ public sealed partial class HyperVWmiService
                 using (obj)
                 {
                     var name = obj["Name"]?.ToString();
+                    var pnpId = string.Empty;
                     if (!string.IsNullOrWhiteSpace(name))
                     {
                         var m = Regex.Match(name, @"^\\\\\?\\(PCI#[^#]+#[^#]+)#\{", RegexOptions.IgnoreCase);
                         if (m.Success)
                         {
-                            partPnpId = m.Groups[1].Value.Replace('#', '\\');
+                            pnpId = m.Groups[1].Value.Replace('#', '\\');
                         }
                     }
-                    if (obj["MaxPartitionVRAM"] is not null)
-                    {
-                        var max = Convert.ToUInt64(obj["MaxPartitionVRAM"]);
-                        if (max > 0) totalPartitionUnits = max;
-                    }
-                    break;
+                    var max = obj["MaxPartitionVRAM"] is not null ? Convert.ToUInt64(obj["MaxPartitionVRAM"]) : 1_000_000_000UL;
+                    partGpus.Add(new PartitionableGpuCandidate(pnpId, max > 0 ? max : 1_000_000_000UL));
                 }
             }
         }
@@ -480,13 +884,15 @@ public sealed partial class HyperVWmiService
         }
 
         var selectedName = string.Empty;
+        string? selectedPnpId = null;
         var selectedVramMb = 4096;
         ulong? fallbackAdapterRam = null;
+        ulong totalPartitionUnits = 1_000_000_000UL;
 
         using (var s = new ManagementObjectSearcher(cimScope, new ObjectQuery("SELECT Name, AdapterRAM, PNPDeviceID FROM Win32_VideoController")))
         using (var res = s.Get())
         {
-            var candidates = new List<(string Name, string PnpId, ulong? AdapterRam)>();
+            var candidates = new List<VideoControllerCandidate>();
             foreach (ManagementObject obj in res)
             {
                 using (obj)
@@ -495,48 +901,22 @@ public sealed partial class HyperVWmiService
                     if (string.IsNullOrWhiteSpace(name)) continue;
                     var pnpId = obj["PNPDeviceID"]?.ToString()?.Trim() ?? string.Empty;
                     ulong? adapterRam = obj["AdapterRAM"] is not null ? Convert.ToUInt64(obj["AdapterRAM"]) : null;
-                    candidates.Add((name, pnpId, adapterRam));
+                    candidates.Add(new VideoControllerCandidate(name, pnpId, adapterRam));
                 }
             }
 
-            var physical = candidates
-                .Where(c => c.PnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase)
-                            && !c.Name.Contains("Microsoft Basic", StringComparison.OrdinalIgnoreCase)
-                            && !c.Name.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
-                            && !c.Name.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase)
-                            && !c.Name.Contains("MttVDD", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            var chosen = (!string.IsNullOrWhiteSpace(partPnpId)
-                ? physical.FirstOrDefault(c => string.Equals(c.PnpId, partPnpId, StringComparison.OrdinalIgnoreCase))
-                : default);
-
-            if (string.IsNullOrWhiteSpace(chosen.Name))
-            {
-                chosen = physical.FirstOrDefault(c =>
-                             c.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)
-                             || c.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase)
-                             || c.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
-                             || c.Name.Contains("GeForce", StringComparison.OrdinalIgnoreCase))
-                         is { Name: not null } discrete
-                    ? discrete
-                    : physical.FirstOrDefault();
-            }
-
-            if (string.IsNullOrWhiteSpace(chosen.Name))
-            {
-                chosen = candidates.FirstOrDefault();
-            }
-
-            if (!string.IsNullOrWhiteSpace(chosen.Name))
+            var (chosen, units) = SelectPreferredPhysicalGpu(candidates, partGpus);
+            totalPartitionUnits = units;
+            if (chosen is not null)
             {
                 selectedName = chosen.Name;
+                selectedPnpId = chosen.PnpId;
                 fallbackAdapterRam = chosen.AdapterRam;
             }
         }
 
-        // Read 64-bit HardwareInformation.qwMemorySize from Display class registry for >4GB GPUs (e.g., 8GB RX 580)
-        var regBytes = TryReadGpuMemoryBytesFromRegistry(selectedName, partPnpId);
+        // Read 64-bit HardwareInformation.qwMemorySize from Display class registry for >4GB GPUs (e.g., 8GB RX 580 / RTX 2060S)
+        var regBytes = TryReadGpuMemoryBytesFromRegistry(selectedName, selectedPnpId);
         if (regBytes is >= 256UL * 1024 * 1024)
         {
             var mb = (int)Math.Round(regBytes.Value / (1024.0 * 1024.0));

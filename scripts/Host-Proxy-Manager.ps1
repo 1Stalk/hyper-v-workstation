@@ -804,31 +804,73 @@ function Update-VHDSetupFile {
 function Get-HostGpuPartitionInfo {
     $hostVramMb = 4096
     $totalUnits = [uint64]1000000000
+    $computeCap = [uint64]1000000000
+    $decodeCap = [uint64]1000000000
     $encodeMax = [uint64]18446744073709551615
     $instancePath = $null
+    $partCount = 0
 
-    $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Select-Object -First 1
+    $partGpus = @(Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)
+    $partCount = $partGpus.Count
+
+    $vcs = @()
+    try {
+        $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+            $_.PNPDeviceID -like 'PCI\*' -and $_.Name -notmatch 'Microsoft Basic|Hyper-V|Virtual Display|MttVDD|Parsec|LuminonCore'
+        })
+    } catch {}
+
+    # Prefer discrete GPU (NVIDIA / AMD / Intel Arc) when multiple partitionable GPUs exist
+    $selectedPg = $null
+    $selectedVc = $null
+    if ($partCount -gt 0) {
+        $bestScore = -1
+        foreach ($pg in $partGpus) {
+            $pnpId = $null
+            if ($pg.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
+                $pnpId = $Matches[1].Replace('#', '\')
+            }
+            $vcMatch = if ($pnpId) { $vcs | Where-Object { $_.PNPDeviceID -ieq $pnpId } | Select-Object -First 1 } else { $null }
+            $score = 0
+            if ($vcMatch) {
+                $score += 10
+                if ($vcMatch.Name -match 'NVIDIA|GeForce|RTX|GTX|Radeon RX|Radeon Pro|Arc') { $score += 100 }
+                elseif ($vcMatch.Name -match 'AMD|Radeon') { $score += 50 }
+            } elseif ($pg.Name -match 'VEN_10DE|VEN_1002') {
+                $score += 50
+            }
+            if ($score -gt $bestScore) {
+                $bestScore = $score
+                $selectedPg = $pg
+                $selectedVc = $vcMatch
+            }
+        }
+        if (-not $selectedPg) { $selectedPg = $partGpus | Select-Object -First 1 }
+    }
+
     $targetPnpId = $null
-    if ($partGpu) {
-        $instancePath = $partGpu.Name
-        if ($partGpu.MaxPartitionVRAM -and $partGpu.MaxPartitionVRAM -gt 0) {
-            $totalUnits = [uint64]$partGpu.MaxPartitionVRAM
+    if ($selectedPg) {
+        $instancePath = $selectedPg.Name
+        if ($selectedPg.MaxPartitionVRAM -and $selectedPg.MaxPartitionVRAM -gt 0) {
+            $totalUnits = [uint64]$selectedPg.MaxPartitionVRAM
         }
-        if ($partGpu.MaxPartitionEncode -and $partGpu.MaxPartitionEncode -gt 0) {
-            $encodeMax = [uint64]$partGpu.MaxPartitionEncode
+        $computeCap = if ($selectedPg.MaxPartitionCompute -and $selectedPg.MaxPartitionCompute -gt 0) { [uint64]$selectedPg.MaxPartitionCompute } else { $totalUnits }
+        $decodeCap = if ($selectedPg.MaxPartitionDecode -and $selectedPg.MaxPartitionDecode -gt 0) { [uint64]$selectedPg.MaxPartitionDecode } else { $totalUnits }
+        if ($selectedPg.MaxPartitionEncode -and $selectedPg.MaxPartitionEncode -gt 0) {
+            $encodeMax = [uint64]$selectedPg.MaxPartitionEncode
         }
-        if ($partGpu.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
+        if ($selectedPg.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
             $targetPnpId = $Matches[1].Replace('#', '\')
         }
     }
 
     try {
-        $vcs = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
-            $_.PNPDeviceID -like 'PCI\*' -and $_.Name -notmatch 'Microsoft Basic|Hyper-V|Virtual Display|MttVDD'
-        }
-        $vc = $null
-        if ($targetPnpId) {
+        $vc = $selectedVc
+        if (-not $vc -and $targetPnpId) {
             $vc = $vcs | Where-Object { $_.PNPDeviceID -ieq $targetPnpId } | Select-Object -First 1
+        }
+        if (-not $vc) {
+            $vc = $vcs | Where-Object { $_.Name -match 'NVIDIA|GeForce|RTX|GTX|AMD|Radeon' } | Select-Object -First 1
         }
         if (-not $vc) {
             $vc = $vcs | Select-Object -First 1
@@ -865,10 +907,352 @@ function Get-HostGpuPartitionInfo {
     } catch {}
 
     return [PSCustomObject]@{
-        VramMb       = $hostVramMb
-        TotalUnits   = $totalUnits
-        EncodeMax    = $encodeMax
-        InstancePath = $instancePath
+        VramMb            = $hostVramMb
+        TotalUnits        = $totalUnits
+        ComputeCap        = $computeCap
+        DecodeCap         = $decodeCap
+        EncodeMax         = $encodeMax
+        InstancePath      = $instancePath
+        PartitionGpuCount = $partCount
+    }
+}
+
+function Resolve-VMConfigFilePath {
+    param([Parameter(Mandatory=$true)]$VM)
+
+    $vmIdUpper = $VM.Id.ToString().ToUpperInvariant()
+    try {
+        $vssd = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_VirtualSystemSettingData -Filter "InstanceID='Microsoft:$vmIdUpper'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($vssd -and $vssd.ConfigurationDataRoot -and $vssd.ConfigurationFile) {
+            $candidate = Join-Path $vssd.ConfigurationDataRoot $vssd.ConfigurationFile
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
+    } catch {}
+
+    if ($VM.ConfigurationLocation) {
+        $candidate = Join-Path (Join-Path $VM.ConfigurationLocation "Virtual Machines") "$vmIdUpper.vmcx"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+
+    $fallback = "C:\ProgramData\Microsoft\Windows\Hyper-V\Virtual Machines\$vmIdUpper.vmcx"
+    if (Test-Path -LiteralPath $fallback) { return $fallback }
+    return $null
+}
+
+function Find-OrphanedVMGpuPartitions {
+    [CmdletBinding()]
+    param([Parameter(Mandatory=$true)][string]$VMName)
+
+    $vm = Get-VM -Name $VMName -ErrorAction Stop
+    $vmcxPath = Resolve-VMConfigFilePath -VM $vm
+    if (-not $vmcxPath) {
+        return [PSCustomObject]@{
+            VM              = $vm
+            HasOrphaned     = $false
+            StaleHostPaths  = @()
+            OrphanedIds     = @()
+            HealthyCount    = @(Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue).Count
+        }
+    }
+
+    $fs = [System.IO.FileStream]::new($vmcxPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $bytes = New-Object byte[] $fs.Length
+        [void]$fs.Read($bytes, 0, $bytes.Length)
+    } finally {
+        $fs.Close()
+    }
+    $text = [System.Text.Encoding]::Unicode.GetString($bytes)
+
+    $liveGpuNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pg in (Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)) {
+        if ($pg.Name) { [void]$liveGpuNames.Add($pg.Name) }
+    }
+
+    $stalePaths = New-Object System.Collections.Generic.List[string]
+    foreach ($m in [regex]::Matches($text, '\\\\\?\\PCI#VEN_[^"\x00]+GPUPARAV', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        if (-not $liveGpuNames.Contains($m.Value) -and -not $stalePaths.Contains($m.Value)) {
+            $stalePaths.Add($m.Value)
+        }
+    }
+
+    $healthyAdapters = @(Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue)
+    if ($stalePaths.Count -eq 0) {
+        return [PSCustomObject]@{
+            VM              = $vm
+            HasOrphaned     = $false
+            StaleHostPaths  = @()
+            OrphanedIds     = @()
+            HealthyCount    = $healthyAdapters.Count
+        }
+    }
+
+    $healthyGuids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ha in $healthyAdapters) {
+        if ($ha.Id -and $ha.Id -match '\\([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') {
+            [void]$healthyGuids.Add($Matches[1])
+        }
+    }
+
+    $vmIdUpper = $vm.Id.ToString().ToUpperInvariant()
+    $orphanedIds = New-Object System.Collections.Generic.List[string]
+    $seenGuids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in [regex]::Matches($text, '99dcd00c-fbd6-42d3-9dfd-1b5ad7058f61.{0,40}?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        $g = $m.Groups[1].Value
+        if (-not $healthyGuids.Contains($g) -and $seenGuids.Add($g)) {
+            $orphanedIds.Add("Microsoft:$vmIdUpper\$g")
+        }
+    }
+
+    return [PSCustomObject]@{
+        VM              = $vm
+        HasOrphaned     = ($orphanedIds.Count -gt 0)
+        StaleHostPaths  = @($stalePaths)
+        OrphanedIds     = @($orphanedIds)
+        HealthyCount    = $healthyAdapters.Count
+    }
+}
+
+function Invoke-WmiWaitConcreteJob {
+    param(
+        [Parameter(Mandatory=$true)]$Scope,
+        [Parameter(Mandatory=$true)][string]$JobPath
+    )
+    $job = New-Object System.Management.ManagementObject($Scope, (New-Object System.Management.ManagementPath($JobPath)), $null)
+    try {
+        for ($i = 0; $i -lt 120; $i++) {
+            $job.Get()
+            $state = [int]$job["JobState"]
+            if ($state -eq 7) { return }
+            if ($state -in @(8, 9, 10)) {
+                $desc = $job["ErrorDescription"]
+                $code = $job["ErrorCode"]
+                throw "Hyper-V job failed (code $code): $desc"
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        throw "Timed out waiting for Hyper-V WMI job."
+    } finally {
+        $job.Dispose()
+    }
+}
+
+function Sync-VMGpuDrivers {
+    [CmdletBinding()]
+    param(
+        [string]$VMName = "",
+        [switch]$RefreshStaging
+    )
+
+    $driversDir = Join-Path $Script:RootDir "staging\drivers"
+    $gpuInfoPath = Join-Path $driversDir "gpu_info.json"
+    $prepareScript = Join-Path $PSScriptRoot "02-Prepare-Drivers.ps1"
+
+    $liveDriverStores = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pg in (Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)) {
+        if ($pg.Name -match '^\\\\\?\\(PCI#[^#]+#[^#]+)#\{') {
+            $instId = $Matches[1].Replace('#', '\')
+            $pnp = Get-PnpDevice -InstanceId $instId -ErrorAction SilentlyContinue
+            if ($pnp) {
+                $inf = ($pnp | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
+                if ($inf) {
+                    $stem = [System.IO.Path]::GetFileNameWithoutExtension([System.IO.Path]::GetFileName($inf))
+                    $pkgDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository" -Directory -Filter "${stem}.inf_*" -ErrorAction SilentlyContinue |
+                              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if ($pkgDir) { [void]$liveDriverStores.Add($pkgDir.Name) }
+                }
+            }
+        }
+    }
+
+    $stagingValid = $false
+    if ((Test-Path -LiteralPath $gpuInfoPath) -and (Test-Path -LiteralPath (Join-Path $driversDir "HostDriverStore\FileRepository"))) {
+        try {
+            $meta = Get-Content -LiteralPath $gpuInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $stagedStores = @($meta.DriverStores)
+            if ($liveDriverStores.Count -eq 0 -or ($stagedStores.Count -gt 0 -and ($liveDriverStores | Where-Object { $_ -in $stagedStores }).Count -eq $liveDriverStores.Count)) {
+                $stagingValid = $true
+            }
+        } catch {}
+    }
+
+    if ((-not $stagingValid -or $RefreshStaging) -and (Test-Path -LiteralPath $prepareScript)) {
+        Write-Host "[+] Refreshing staged GPU-PV drivers for current host GPU..." -ForegroundColor Cyan
+        & $prepareScript -SkipSunshine | Out-Null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($VMName)) {
+        return $true
+    }
+
+    if (-not (Test-Path -LiteralPath (Join-Path $driversDir "HostDriverStore\FileRepository"))) {
+        return $false
+    }
+
+    $vm = Get-VM -Name $VMName -ErrorAction Stop
+    if ($vm.State -ne 'Off') {
+        Write-Warning "VM '$VMName' must be Off to sync GPU drivers into VHDX."
+        return $false
+    }
+
+    $vhd = Get-VMHardDiskDrive -VMName $VMName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $vhd -or -not (Test-Path -LiteralPath $vhd.Path)) { return $false }
+
+    $stagedPkgDirs = @(Get-ChildItem (Join-Path $driversDir "HostDriverStore\FileRepository") -Directory -ErrorAction SilentlyContinue)
+    if ($stagedPkgDirs.Count -eq 0) { return $false }
+
+    $mountedVhd = Mount-VHD -Path $vhd.Path -Passthru -ErrorAction Stop
+    $diskNumber = $mountedVhd.DiskNumber
+    $assignedTempLetter = $null
+    $winPart = $null
+    Start-Sleep -Seconds 1
+    try {
+        $winPart = Get-Partition -DiskNumber $diskNumber | Where-Object {
+            $_.Type -like "*Basic data*" -or $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
+        } | Sort-Object Size -Descending | Select-Object -First 1
+        if (-not $winPart) { return $false }
+
+        $winLetter = $winPart.DriveLetter
+        if (-not $winLetter) {
+            $vol = Get-Volume -Partition $winPart -ErrorAction SilentlyContinue
+            if ($vol -and $vol.DriveLetter) {
+                $winLetter = [string]$vol.DriveLetter
+            } else {
+                $usedLetters = (Get-Volume | Where-Object { $_.DriveLetter }).DriveLetter
+                $freeLetter = 71..89 | ForEach-Object { [char]$_ } | Where-Object { $_ -notin $usedLetters } | Select-Object -First 1
+                if ($freeLetter) {
+                    Set-Partition -DiskNumber $diskNumber -PartitionNumber $winPart.PartitionNumber -NewDriveLetter $freeLetter -ErrorAction SilentlyContinue | Out-Null
+                    $winLetter = $freeLetter
+                    $assignedTempLetter = $freeLetter
+                }
+            }
+        }
+        if (-not $winLetter) { return $false }
+
+        $guestRepo = "${winLetter}:\Windows\System32\HostDriverStore\FileRepository"
+        $missing = $stagedPkgDirs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $guestRepo $_.Name)) }
+        if ($missing) {
+            Write-Host "[+] Syncing host GPU-PV drivers into '$VMName' VHDX..." -ForegroundColor Green
+            New-Item -ItemType Directory -Path $guestRepo -Force | Out-Null
+            Copy-Item -Path (Join-Path $driversDir "HostDriverStore\FileRepository\*") -Destination $guestRepo -Recurse -Force
+            if (Test-Path (Join-Path $driversDir "System32")) {
+                Copy-Item -Path (Join-Path $driversDir "System32\*") -Destination "${winLetter}:\Windows\System32" -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path (Join-Path $driversDir "SysWOW64")) {
+                Copy-Item -Path (Join-Path $driversDir "SysWOW64\*") -Destination "${winLetter}:\Windows\SysWOW64" -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        return $true
+    } finally {
+        if ($assignedTempLetter -and $winPart) {
+            Remove-PartitionAccessPath -DiskNumber $diskNumber -PartitionNumber $winPart.PartitionNumber -AccessPath "${assignedTempLetter}:\" -ErrorAction SilentlyContinue | Out-Null
+        }
+        Dismount-VHD -Path $vhd.Path -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
+function Repair-VMGpuPartitionAdapter {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][string]$VMName,
+        [int]$DefaultVramMb = 1024,
+        [switch]$SkipReAdd,
+        [switch]$SyncDrivers,
+        [switch]$ForceStop
+    )
+
+    $scan = Find-OrphanedVMGpuPartitions -VMName $VMName
+    $removedCount = 0
+    $reAdded = $false
+
+    if ($scan.HasOrphaned) {
+        if ($scan.VM.State -ne 'Off') {
+            if (-not $ForceStop) {
+                throw "VM '$VMName' has stale GPU-PV adapter(s) from previous hardware and must be turned off to repair."
+            }
+            Stop-VM -Name $VMName -TurnOff -Force -ErrorAction Stop
+            $timeout = 20
+            while ((Get-VM -Name $VMName).State -ne 'Off' -and $timeout -gt 0) {
+                Start-Sleep -Seconds 1
+                $timeout--
+            }
+        }
+
+        Write-Host "[!] Detected $($scan.OrphanedIds.Count) orphaned GPU-PV adapter(s) on '$VMName' (old GPU: $($scan.StaleHostPaths -join ', ')). Repairing..." -ForegroundColor Yellow
+
+        Add-Type -AssemblyName System.Management -ErrorAction SilentlyContinue
+        $scope = New-Object System.Management.ManagementScope("\\.\root\virtualization\v2")
+        $scope.Connect()
+        $vmmsSearcher = New-Object System.Management.ManagementObjectSearcher($scope, (New-Object System.Management.ObjectQuery("SELECT * FROM Msvm_VirtualSystemManagementService")))
+        $vmms = $vmmsSearcher.Get() | Select-Object -First 1
+        if (-not $vmms) {
+            throw "Failed to connect to Msvm_VirtualSystemManagementService."
+        }
+
+        $resourcePaths = @($scan.OrphanedIds | ForEach-Object { "\\.\root\virtualization\v2:Msvm_GpuPartitionSettingData.InstanceID='$_'" })
+        $inParams = $vmms.GetMethodParameters("RemoveResourceSettings")
+        $inParams["ResourceSettings"] = [string[]]$resourcePaths
+        $outParams = $vmms.InvokeMethod("RemoveResourceSettings", $inParams, $null)
+        $ret = [uint32]$outParams["ReturnValue"]
+        if ($ret -eq 4096 -and $outParams["Job"]) {
+            Invoke-WmiWaitConcreteJob -Scope $scope -JobPath ([string]$outParams["Job"])
+        } elseif ($ret -ne 0) {
+            throw "RemoveResourceSettings failed with code $ret while removing orphaned GPU-PV adapter."
+        }
+        $removedCount = $scan.OrphanedIds.Count
+        Write-Host "[+] Removed $removedCount orphaned GPU-PV adapter(s) from '$VMName'." -ForegroundColor Green
+
+        if (-not $SkipReAdd) {
+            $remaining = @(Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                $hostGpu = Get-HostGpuPartitionInfo
+                if ($hostGpu.PartitionGpuCount -gt 0) {
+                    $targetMb = [math]::Min([math]::Max(256, $DefaultVramMb), $hostGpu.VramMb)
+                    $vramUnits = [uint64][math]::Min([uint64][math]::Round(([double]$targetMb / [double]$hostGpu.VramMb) * [double]$hostGpu.TotalUnits), $hostGpu.TotalUnits)
+                    if ($vramUnits -lt 1) { $vramUnits = [uint64]1 }
+                    $computeAlloc = [uint64][math]::Min($vramUnits, $hostGpu.ComputeCap)
+                    $decodeAlloc = [uint64][math]::Min($vramUnits, $hostGpu.DecodeCap)
+                    $encodeMax = $hostGpu.EncodeMax
+                    $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
+
+                    if ($hostGpu.PartitionGpuCount -gt 1 -and $hostGpu.InstancePath) {
+                        Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $hostGpu.InstancePath -ErrorAction Stop
+                    } else {
+                        Add-VMGpuPartitionAdapter -VMName $VMName -ErrorAction Stop
+                    }
+                    Set-VMGpuPartitionAdapter -VMName $VMName `
+                        -MinPartitionVRAM 1 `
+                        -MaxPartitionVRAM $vramUnits `
+                        -OptimalPartitionVRAM $vramUnits `
+                        -MinPartitionCompute 1 `
+                        -MaxPartitionCompute $computeAlloc `
+                        -OptimalPartitionCompute $computeAlloc `
+                        -MinPartitionDecode 1 `
+                        -MaxPartitionDecode $decodeAlloc `
+                        -OptimalPartitionDecode $decodeAlloc `
+                        -MinPartitionEncode $encodeMin `
+                        -MaxPartitionEncode $encodeMax `
+                        -OptimalPartitionEncode $encodeMax `
+                        -ErrorAction Stop
+                    $reAdded = $true
+                    Write-Host "[+] Re-attached hardware-agnostic GPU-PV adapter ($targetMb MB VRAM) to '$VMName'." -ForegroundColor Green
+                }
+            }
+        }
+
+        if ($SyncDrivers) {
+            try {
+                [void](Sync-VMGpuDrivers -VMName $VMName)
+            } catch {
+                Write-Warning "GPU driver sync warning for '$VMName': $($_.Exception.Message)"
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Repaired     = ($removedCount -gt 0)
+        RemovedCount = $removedCount
+        ReAdded      = $reAdded
     }
 }
 
@@ -887,6 +1271,10 @@ function Set-VMHardwareConfig {
     $hostMaxVramMb = $hostGpu.VramMb
     $totalVramUnits = [double]$hostGpu.TotalUnits
 
+    if ($vm.State -eq 'Off') {
+        [void](Repair-VMGpuPartitionAdapter -VMName $VMName -SkipReAdd)
+    }
+
     $needsStop = $false
     if ($CPUCount -gt 0 -and $CPUCount -ne $vm.ProcessorCount) { $needsStop = $true }
     if ($RAMBytes -gt 0 -and $RAMBytes -ne $vm.MemoryStartup) { $needsStop = $true }
@@ -896,7 +1284,7 @@ function Set-VMHardwareConfig {
         if ($gpu -and $gpu.MaxPartitionVRAM) {
             $currentMB = [math]::Round(($gpu.MaxPartitionVRAM / $totalVramUnits) * $hostMaxVramMb)
         }
-        if ($VRAMMB -ne $currentMB) { $needsStop = $true }
+        if ($VRAMMB -ne $currentMB -or (-not $gpu -and $VRAMMB -gt 0)) { $needsStop = $true }
     }
 
     if ($needsStop -and $vm.State -ne 'Off') {
@@ -913,6 +1301,7 @@ function Set-VMHardwareConfig {
         if ((Get-VM -Name $VMName).State -ne 'Off') {
             throw "Failed to stop virtual machine '$VMName'."
         }
+        [void](Repair-VMGpuPartitionAdapter -VMName $VMName -SkipReAdd)
     }
 
     # 1. CPU
@@ -956,9 +1345,12 @@ function Set-VMHardwareConfig {
                     Remove-VMGpuPartitionAdapter -VMName $VMName -Confirm:$false -ErrorAction Stop
                 }
             } else {
+                if ($hostGpu.PartitionGpuCount -eq 0) {
+                    throw "No partitionable GPU found on host (Get-VMHostPartitionableGpu returned empty)."
+                }
                 if (-not $existingGpu) {
                     Write-Host "[+] Adding GPU-PV partition adapter to $VMName..." -ForegroundColor Green
-                    if ($hostGpu.InstancePath) {
+                    if ($hostGpu.PartitionGpuCount -gt 1 -and $hostGpu.InstancePath) {
                         Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $hostGpu.InstancePath -ErrorAction Stop
                     } else {
                         Add-VMGpuPartitionAdapter -VMName $VMName -ErrorAction Stop
@@ -966,6 +1358,8 @@ function Set-VMHardwareConfig {
                 }
                 $vramUnits = [uint64][math]::Min([uint64][math]::Round(([double]$VRAMMB / [double]$hostMaxVramMb) * $totalVramUnits), [uint64]$hostGpu.TotalUnits)
                 if ($vramUnits -lt 1) { $vramUnits = [uint64]1 }
+                $computeAlloc = [uint64][math]::Min($vramUnits, [uint64]$hostGpu.ComputeCap)
+                $decodeAlloc = [uint64][math]::Min($vramUnits, [uint64]$hostGpu.DecodeCap)
                 $encodeMax = $hostGpu.EncodeMax
                 $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
                 Write-Host "[+] Configuring GPU-PV VRAM: $VRAMMB MB ($vramUnits units of $hostMaxVramMb MB) on $VMName..." -ForegroundColor Green
@@ -974,11 +1368,11 @@ function Set-VMHardwareConfig {
                     -MaxPartitionVRAM $vramUnits `
                     -OptimalPartitionVRAM $vramUnits `
                     -MinPartitionCompute 1 `
-                    -MaxPartitionCompute $vramUnits `
-                    -OptimalPartitionCompute $vramUnits `
+                    -MaxPartitionCompute $computeAlloc `
+                    -OptimalPartitionCompute $computeAlloc `
                     -MinPartitionDecode 1 `
-                    -MaxPartitionDecode $vramUnits `
-                    -OptimalPartitionDecode $vramUnits `
+                    -MaxPartitionDecode $decodeAlloc `
+                    -OptimalPartitionDecode $decodeAlloc `
                     -MinPartitionEncode $encodeMin `
                     -MaxPartitionEncode $encodeMax `
                     -OptimalPartitionEncode $encodeMax `
@@ -1370,5 +1764,6 @@ function Remove-GamingVM {
 if ($MyInvocation.MyCommand.CommandType -eq 'Script' -and $ExecutionContext.SessionState.Module) {
     Export-ModuleMember -Function Get-ProxyConfig, Save-ProxyConfig, Test-ProxyEndpoint, Build-SingBoxConfig, `
                                 Start-ProxyEngine, Stop-ProxyEngine, Set-VMProxyRouting, Get-VMProxyState, Remove-ProxyProfile, `
-                                Set-VMHardwareConfig, Rename-GamingVM, Set-VMStaticIP, Remove-GamingVM, Update-VHDSetupFile -ErrorAction SilentlyContinue
+                                Set-VMHardwareConfig, Rename-GamingVM, Set-VMStaticIP, Remove-GamingVM, Update-VHDSetupFile, `
+                                Get-HostGpuPartitionInfo, Find-OrphanedVMGpuPartitions, Repair-VMGpuPartitionAdapter, Sync-VMGpuDrivers -ErrorAction SilentlyContinue
 }

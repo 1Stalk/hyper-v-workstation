@@ -304,10 +304,12 @@ public sealed partial class VmConsoleViewModel : ObservableObject
     [RelayCommand]
     private async Task RefreshAsync()
     {
-        using var _ = BeginGlobalTask("Обновление списка VM...");
+        using var taskScope = BeginGlobalTask("Обновление списка VM...");
         _services.ProxyConfig.InvalidateCache();
+        _services.Wmi.InvalidateGpuCapacityCache();
         ReloadProxyProfilesFromConfig();
         await _services.VmMonitor.RefreshNowAsync();
+        _ = LoadHostHardwareAsync();
         AppendLog("Список виртуальных машин обновлен.");
     }
 
@@ -319,11 +321,34 @@ public sealed partial class VmConsoleViewModel : ObservableObject
 
         vm.IsBusy = true;
         vm.BusyText = "Запуск...";
-        using var _ = BeginGlobalTask($"Запуск {vm.Name}...");
+        using var taskScope = BeginGlobalTask($"Запуск {vm.Name}...");
         AppendLog($"Запуск виртуальной машины '{vm.Name}'...");
 
         try
         {
+            var preflight = await _services.Wmi.PrepareOrValidateVmForStartAsync(vm.Name);
+            if (!string.IsNullOrWhiteSpace(preflight.BlockingReason))
+            {
+                throw new InvalidOperationException(preflight.BlockingReason);
+            }
+
+            if (preflight.NeedsGpuRepair)
+            {
+                vm.BusyText = "Восстановление GPU-PV...";
+                AppendLog($"[Авто-восстановление] Для '{vm.Name}' обнаружен устаревший GPU-PV адаптер (смена видеокарты). Перепривязка к текущему GPU...");
+                var eName = PowerShellRunnerService.EscapeSingleQuoted(vm.Name);
+                var repRes = await _services.PowerShell.RunHostProxyCommandAsync(
+                    $"Repair-VMGpuPartitionAdapter -VMName '{eName}' -SyncDrivers",
+                    AppendLog);
+                if (!repRes.Success)
+                {
+                    throw new InvalidOperationException(FirstNonEmpty(repRes.StandardError, repRes.StandardOutput, "Не удалось восстановить GPU-PV адаптер."));
+                }
+                vm.BusyText = "Запуск...";
+                _services.Wmi.InvalidateGpuCapacityCache();
+                _ = LoadHostHardwareAsync();
+            }
+
             await _services.Wmi.StartVmAsync(vm.Name);
             AppendLog($"Виртуальная машина '{vm.Name}' успешно запущена!");
             Notify("VM запущена", $"{vm.Name} успешно запущена.", false);

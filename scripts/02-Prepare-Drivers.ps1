@@ -193,6 +193,8 @@ try {
 $driverRepoDirs = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
 $driverInfPaths = New-Object System.Collections.Generic.List[string]
 $detectedGpuNames = New-Object System.Collections.Generic.List[string]
+$detectedDriverVersions = New-Object System.Collections.Generic.List[string]
+$detectedDeviceIds = New-Object System.Collections.Generic.List[string]
 $detectedVendors = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
 
 function Add-DriverPackageByInfName([string]$infPublishedOrName) {
@@ -228,8 +230,10 @@ function Add-DriverPackageByInfName([string]$infPublishedOrName) {
 foreach ($gpuDev in $gpuDevices) {
     $gpuName = $gpuDev.FriendlyName
     $detectedGpuNames.Add($gpuName)
+    if ($gpuDev.InstanceId) { $detectedDeviceIds.Add($gpuDev.InstanceId) }
     $prov = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverProvider -ErrorAction SilentlyContinue).Data
     $ver = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data
+    if ($ver) { $detectedDriverVersions.Add([string]$ver) }
     $infPathProp = ($gpuDev | Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
 
     if ($prov -match 'AMD|Advanced Micro Devices' -or $gpuName -match 'AMD|Radeon') {
@@ -380,10 +384,12 @@ Write-Host "[+] Staged $sys32Count System32 file(s) and $syswowCount SysWOW64 fi
 
 # Write gpu_info.json metadata
 $gpuMeta = [PSCustomObject]@{
-    Gpus         = @($detectedGpuNames)
-    Vendors      = @($detectedVendors)
-    DriverStores = @($driverRepoDirs.Keys)
-    StagedAt     = (Get-Date).ToString("o")
+    Gpus           = @($detectedGpuNames)
+    Vendors        = @($detectedVendors)
+    DriverVersions = @($detectedDriverVersions)
+    DeviceIds      = @($detectedDeviceIds)
+    DriverStores   = @($driverRepoDirs.Keys)
+    StagedAt       = (Get-Date).ToString("o")
 }
 $gpuMeta | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $driverStaging "gpu_info.json") -Encoding UTF8
 

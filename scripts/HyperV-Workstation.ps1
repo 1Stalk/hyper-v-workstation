@@ -740,6 +740,12 @@ $BtnStartVM.Add_Click({
     if (-not $sel) { return }
     Write-ConsoleLog "Запуск виртуальной машины '$($sel.Name)'..."
     try {
+        if (Get-Command Repair-VMGpuPartitionAdapter -ErrorAction SilentlyContinue) {
+            $rep = Repair-VMGpuPartitionAdapter -VMName $sel.Name -SyncDrivers
+            if ($rep.Repaired) {
+                Write-ConsoleLog "Авто-восстановление GPU-PV для '$($sel.Name)': удалён устаревший адаптер прежней видеокарты."
+            }
+        }
         Start-VM -Name $sel.Name -ErrorAction Stop
         Write-ConsoleLog "Виртуальная машина '$($sel.Name)' успешно запущена!"
         Start-Sleep -Seconds 1
@@ -795,6 +801,12 @@ $BtnOpenStream.Add_Click({
         $startNow = [System.Windows.MessageBox]::Show("Виртуальная машина '$($sel.Name)' не запущена. Запустить сейчас?", "Запуск VM", "YesNo", "Question")
         if ($startNow -eq "Yes") {
             Write-ConsoleLog "Запуск VM перед открытием стрима..."
+            if (Get-Command Repair-VMGpuPartitionAdapter -ErrorAction SilentlyContinue) {
+                $rep = Repair-VMGpuPartitionAdapter -VMName $sel.Name -SyncDrivers
+                if ($rep.Repaired) {
+                    Write-ConsoleLog "Авто-восстановление GPU-PV для '$($sel.Name)': удалён устаревший адаптер прежней видеокарты."
+                }
+            }
             Start-VM -Name $sel.Name
             Refresh-VMList
         } else {

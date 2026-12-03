@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Text;
 using HyperVWorkstation.Models;
 using HyperVWorkstation.Services;
 using HyperVWorkstation.ViewModels;
@@ -256,6 +257,80 @@ public sealed class CoreLogicTests
 
             var hasUtf8Bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
             Assert.True(hasUtf8Bom, $"PowerShell 5.1 script contains non-ASCII text without UTF-8 BOM: {file}");
+        }
+    }
+
+    [Fact]
+    public void ExtractOrphanedGpuAdapterGuidsFromVmcx_DetectsOnlyStaleAdapters()
+    {
+        const string oldPath = @"\\?\PCI#VEN_10DE&DEV_1C82&SUBSYS_37331458&REV_A1#4&2a43d483&0&0010#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+        const string newPath = @"\\?\PCI#VEN_10DE&DEV_1F06&SUBSYS_C7571462&REV_A1#4&2a43d483&0&0010#{064092b3-625e-43bf-9eb5-dc845897dd59}\GPUPARAV";
+        const string staleGuid = "a7a5e098-e249-4507-850f-115896b27d9b";
+        const string healthyGuid = "1c70ed31-f49b-4611-8051-c7893c969ce2";
+        const string schemaTag = "99dcd00c-fbd6-42d3-9dfd-1b5ad7058f61";
+
+        var syntheticText =
+            $"{schemaTag}....{staleGuid}..GPU Partition..{oldPath}.." +
+            $"{schemaTag}....{healthyGuid}..GPU Partition";
+        var bytes = Encoding.Unicode.GetBytes(syntheticText);
+
+        var liveGpus = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { newPath };
+        var healthy = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { healthyGuid };
+
+        var orphaned = HyperVWmiService.ExtractOrphanedGpuAdapterGuidsFromVmcx(bytes, liveGpus, healthy);
+        Assert.Single(orphaned);
+        Assert.Equal(staleGuid, orphaned[0]);
+
+        // When old GPU path IS present on host, nothing is orphaned
+        liveGpus.Add(oldPath);
+        Assert.Empty(HyperVWmiService.ExtractOrphanedGpuAdapterGuidsFromVmcx(bytes, liveGpus, healthy));
+
+        // Wildcard .vmcx without PCI#...GPUPARAV is never flagged as orphaned
+        var wildcardBytes = Encoding.Unicode.GetBytes($"{schemaTag}....{healthyGuid}..GPU Partition");
+        Assert.Empty(HyperVWmiService.ExtractOrphanedGpuAdapterGuidsFromVmcx(wildcardBytes, new HashSet<string>(StringComparer.OrdinalIgnoreCase), healthy));
+    }
+
+    [Fact]
+    public void SelectPreferredPhysicalGpu_PrefersDiscreteGpuOverIntegrated()
+    {
+        var controllers = new HyperVWmiService.VideoControllerCandidate[]
+        {
+            new("Microsoft Hyper-V Video", @"VMBUS\...", null),
+            new("Intel(R) UHD Graphics 770", @"PCI\VEN_8086&DEV_A780&SUBSYS_00000000&REV_04\3&11583659&0&10", 1073741824UL),
+            new("NVIDIA GeForce RTX 2060 SUPER", @"PCI\VEN_10DE&DEV_1F06&SUBSYS_C7571462&REV_A1\4&2A43D483&0&0010", 4293918720UL)
+        };
+        var partGpus = new HyperVWmiService.PartitionableGpuCandidate[]
+        {
+            new(@"PCI\VEN_8086&DEV_A780&SUBSYS_00000000&REV_04\3&11583659&0&10", 500_000_000UL),
+            new(@"PCI\VEN_10DE&DEV_1F06&SUBSYS_C7571462&REV_A1\4&2A43D483&0&0010", 1_000_000_000UL)
+        };
+
+        var (chosen, units) = HyperVWmiService.SelectPreferredPhysicalGpu(controllers, partGpus);
+        Assert.NotNull(chosen);
+        Assert.Equal("NVIDIA GeForce RTX 2060 SUPER", chosen!.Name);
+        Assert.Equal(1_000_000_000UL, units);
+    }
+
+    [Fact]
+    public void IsStagedGpuMatchingHost_DetectsGpuAndDriverVersionChanges()
+    {
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(tempFile, """
+                {
+                  "Gpus": ["NVIDIA GeForce RTX 2060 SUPER"],
+                  "DriverVersions": ["32.0.15.6094"]
+                }
+                """);
+
+            Assert.True(SystemDiagnosticsService.IsStagedGpuMatchingHost(tempFile, [("NVIDIA GeForce RTX 2060 SUPER", "32.0.15.6094")]));
+            Assert.False(SystemDiagnosticsService.IsStagedGpuMatchingHost(tempFile, [("NVIDIA GeForce RTX 2060 SUPER", "32.0.15.6614")]));
+            Assert.False(SystemDiagnosticsService.IsStagedGpuMatchingHost(tempFile, [("AMD Radeon RX 580 2048SP", "31.0.21912.14")]));
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
         }
     }
 }

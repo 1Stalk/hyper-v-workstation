@@ -240,6 +240,34 @@ try {
         }
     }
 
+    # Ensure guest VHDX has current host GPU-PV drivers if host hardware changed since Gaming-Base.vhdx was built
+    $proxyMgrForDrv = Join-Path $PSScriptRoot "Host-Proxy-Manager.ps1"
+    if (Test-Path $proxyMgrForDrv) {
+        try {
+            . $proxyMgrForDrv
+            [void](Sync-VMGpuDrivers)
+            $stagedDrvRoot = Join-Path $RepoRoot "staging\drivers"
+            $stagedRepo = Join-Path $stagedDrvRoot "HostDriverStore\FileRepository"
+            if (Test-Path $stagedRepo) {
+                $guestRepo = "${winLetter}:\Windows\System32\HostDriverStore\FileRepository"
+                $missingPkgs = Get-ChildItem $stagedRepo -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path (Join-Path $guestRepo $_.Name)) }
+                if ($missingPkgs) {
+                    Write-Host "    -> Syncing updated host GPU-PV drivers into guest VHDX..." -ForegroundColor Cyan
+                    New-Item -ItemType Directory -Path $guestRepo -Force | Out-Null
+                    Copy-Item -Path "$stagedRepo\*" -Destination $guestRepo -Recurse -Force
+                    if (Test-Path (Join-Path $stagedDrvRoot "System32")) {
+                        Copy-Item -Path (Join-Path $stagedDrvRoot "System32\*") -Destination "${winLetter}:\Windows\System32" -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                    if (Test-Path (Join-Path $stagedDrvRoot "SysWOW64")) {
+                        Copy-Item -Path (Join-Path $stagedDrvRoot "SysWOW64\*") -Destination "${winLetter}:\Windows\SysWOW64" -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "    [!] Notice syncing GPU-PV drivers: $_"
+        }
+    }
+
     # Update ComputerName and sanitize Windows 11 unattend.xml tags if present
     $pantherXml = "${winLetter}:\Windows\Panther\unattend.xml"
     $sysprepXml = "${winLetter}:\Windows\System32\Sysprep\unattend.xml"
@@ -363,25 +391,43 @@ if ($gamingNic) {
 
 # 9. Attach GPU Partition Adapter
 if ($VRAMUnits -gt 0) {
-    $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $partGpu) {
+    $allPartGpus = @(Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)
+    if ($allPartGpus.Count -eq 0) {
         throw "No partitionable GPU found on host (Get-VMHostPartitionableGpu returned empty)."
     }
 
-    $vramCap = if ($partGpu.MaxPartitionVRAM -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
-    $computeCap = if ($partGpu.MaxPartitionCompute -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
-    $decodeCap = if ($partGpu.MaxPartitionDecode -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
-    $encodeMax = if ($partGpu.MaxPartitionEncode -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+    $proxyMgrPath = Join-Path $PSScriptRoot "Host-Proxy-Manager.ps1"
+    $hostGpuInfo = $null
+    if (Test-Path $proxyMgrPath) {
+        . $proxyMgrPath
+        $hostGpuInfo = Get-HostGpuPartitionInfo
+    }
+
+    if ($hostGpuInfo) {
+        $vramCap = $hostGpuInfo.TotalUnits
+        $computeCap = $hostGpuInfo.ComputeCap
+        $decodeCap = $hostGpuInfo.DecodeCap
+        $encodeMax = $hostGpuInfo.EncodeMax
+        $preferredPath = $hostGpuInfo.InstancePath
+    } else {
+        $partGpu = $allPartGpus | Select-Object -First 1
+        $vramCap = if ($partGpu.MaxPartitionVRAM -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
+        $computeCap = if ($partGpu.MaxPartitionCompute -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
+        $decodeCap = if ($partGpu.MaxPartitionDecode -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
+        $encodeMax = if ($partGpu.MaxPartitionEncode -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+        $preferredPath = $partGpu.Name
+    }
 
     $vramAlloc = [uint64][math]::Min($VRAMUnits, $vramCap)
     $computeAlloc = [uint64][math]::Min($VRAMUnits, $computeCap)
     $decodeAlloc = [uint64][math]::Min($VRAMUnits, $decodeCap)
     $encodeMin = if ($encodeMax -ge 1) { [uint64]1 } else { [uint64]0 }
 
-    Write-Host "[+] Allocating GPU-PV Partition ($vramAlloc units VRAM on $($partGpu.Name))..." -ForegroundColor Green
-    if ($partGpu.Name) {
-        Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $partGpu.Name
+    if ($allPartGpus.Count -gt 1 -and $preferredPath) {
+        Write-Host "[+] Allocating GPU-PV Partition ($vramAlloc units VRAM on $preferredPath)..." -ForegroundColor Green
+        Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $preferredPath
     } else {
+        Write-Host "[+] Allocating hardware-agnostic GPU-PV Partition ($vramAlloc units VRAM)..." -ForegroundColor Green
         Add-VMGpuPartitionAdapter -VMName $VMName
     }
     Set-VMGpuPartitionAdapter -VMName $VMName `

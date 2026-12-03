@@ -133,6 +133,17 @@ public partial class VmSettingsDialog : FluentWindow
             presets.Add((mb, $"{mb} MB VRAM ({unitLabel} единиц • {note})"));
         }
 
+        foreach (var stdMb in new[] { 512, 1024, 2048, 4096 })
+        {
+            if (stdMb < hostVram && seenMb.Add(stdMb))
+            {
+                var pct = Math.Round((double)stdMb / hostVram * 100.0, 0);
+                presets.Add((stdMb, $"{stdMb} MB VRAM (~{pct:0}% GPU)"));
+            }
+        }
+
+        presets.Sort((a, b) => a.Mb.CompareTo(b.Mb));
+
         var matched = false;
         foreach (var (mb, label) in presets)
         {

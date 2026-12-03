@@ -168,19 +168,37 @@ try {
 # 5. Cycle GPU-PV Adapter and Restore Partition Limits
 if ($CycleGpuPV) {
     Write-Host "[4/5] Recycling GPU Partition Adapter..." -ForegroundColor Yellow
+    $proxyMgrPath = Join-Path $PSScriptRoot "Host-Proxy-Manager.ps1"
+    $hostGpuInfo = $null
+    if (Test-Path $proxyMgrPath) {
+        . $proxyMgrPath
+        $repairRes = Repair-VMGpuPartitionAdapter -VMName $VMName
+        if ($repairRes.Repaired) {
+            Write-Host "  [+] Repaired stale GPU-PV adapter from previous host hardware." -ForegroundColor Green
+        }
+        $hostGpuInfo = Get-HostGpuPartitionInfo
+    }
+
     $gpuAdapters = Get-VMGpuPartitionAdapter -VMName $VMName -ErrorAction SilentlyContinue
     if ($gpuAdapters) {
-        $hostInstancePath = $gpuAdapters[0].InstancePath
+        $allPartGpus = @(Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)
         if (-not $PSBoundParameters.ContainsKey('VRAMUnits') -and $gpuAdapters[0].MaxPartitionVRAM) {
             $VRAMUnits = $gpuAdapters[0].MaxPartitionVRAM
         }
-        $partGpu = Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue | Where-Object {
-            (-not $hostInstancePath) -or ($_.Name -eq $hostInstancePath)
-        } | Select-Object -First 1
-        $vramCap = if ($partGpu -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
-        $computeCap = if ($partGpu -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
-        $decodeCap = if ($partGpu -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
-        $encodeMax = if ($partGpu -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+        if ($hostGpuInfo) {
+            $vramCap = $hostGpuInfo.TotalUnits
+            $computeCap = $hostGpuInfo.ComputeCap
+            $decodeCap = $hostGpuInfo.DecodeCap
+            $encodeMax = $hostGpuInfo.EncodeMax
+            $preferredPath = $hostGpuInfo.InstancePath
+        } else {
+            $partGpu = $allPartGpus | Select-Object -First 1
+            $vramCap = if ($partGpu -and $partGpu.MaxPartitionVRAM -gt 0) { [uint64]$partGpu.MaxPartitionVRAM } else { [uint64]1000000000 }
+            $computeCap = if ($partGpu -and $partGpu.MaxPartitionCompute -gt 0) { [uint64]$partGpu.MaxPartitionCompute } else { $vramCap }
+            $decodeCap = if ($partGpu -and $partGpu.MaxPartitionDecode -gt 0) { [uint64]$partGpu.MaxPartitionDecode } else { $vramCap }
+            $encodeMax = if ($partGpu -and $partGpu.MaxPartitionEncode -gt 0) { [uint64]$partGpu.MaxPartitionEncode } else { [uint64]18446744073709551615 }
+            $preferredPath = if ($partGpu) { $partGpu.Name } else { $null }
+        }
 
         $vramAlloc = [uint64][math]::Min($VRAMUnits, $vramCap)
         $computeAlloc = [uint64][math]::Min($VRAMUnits, $computeCap)
@@ -189,10 +207,8 @@ if ($CycleGpuPV) {
 
         Remove-VMGpuPartitionAdapter -VMName $VMName
         Start-Sleep -Milliseconds 500
-        if ($hostInstancePath) {
-            Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $hostInstancePath
-        } elseif ($partGpu -and $partGpu.Name) {
-            Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $partGpu.Name
+        if ($allPartGpus.Count -gt 1 -and $preferredPath) {
+            Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $preferredPath
         } else {
             Add-VMGpuPartitionAdapter -VMName $VMName
         }

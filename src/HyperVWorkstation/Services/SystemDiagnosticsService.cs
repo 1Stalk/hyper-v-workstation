@@ -2,6 +2,7 @@ using System.IO;
 using System.Management;
 using System.Security.Principal;
 using System.ServiceProcess;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using HyperVWorkstation.Models;
 
@@ -39,7 +40,7 @@ public sealed class SystemDiagnosticsService
 
         var admin = await adminTask;
         var (hvCheck, showEnableHv) = await hyperVTask;
-        var (gpu, isAmdGpu) = await gpuTask;
+        var (gpu, isAmdGpu, activeGpus) = await gpuTask;
         var hostHw = await hostHwTask;
         var (toolsCheck, toolsReady, toolsBadge) = await toolsTask;
         var iso = await isoTask;
@@ -47,12 +48,25 @@ public sealed class SystemDiagnosticsService
         var disk = await diskTask;
         var (netCheck, swExists, baseExists, vmExists) = await netVmTask;
 
+        var gpuInfoPath = Path.Combine(_paths.StagingDir, "drivers", "gpu_info.json");
+        var driversStaged = Directory.Exists(Path.Combine(_paths.StagingDir, "drivers", "HostDriverStore"))
+                            && File.Exists(Path.Combine(_paths.StagingDir, "guest_setup", "install_guest_tools.ps1"));
+        var driversMatchHost = !driversStaged || IsStagedGpuMatchingHost(gpuInfoPath, activeGpus);
+        var driversReady = driversStaged && driversMatchHost;
+
+        if (driversStaged && !driversMatchHost && gpu.State == DiagnosticState.Ok)
+        {
+            gpu = gpu with
+            {
+                State = DiagnosticState.Warning,
+                Text = $"{gpu.Text} • staging устарел",
+                LogMessage = $"{gpu.LogMessage} | [!] Драйверы в staging\\drivers не совпадают с текущим GPU хоста — перевыполните Шаг 2 (02-Prepare-Drivers.ps1)."
+            };
+        }
+
         var checks = new[] { admin, hvCheck, gpu, toolsCheck, iso, soft, disk, netCheck };
         var errors = checks.Count(c => c.State == DiagnosticState.Error);
         var warnings = checks.Count(c => c.State == DiagnosticState.Warning);
-
-        var driversReady = Directory.Exists(Path.Combine(_paths.StagingDir, "drivers", "HostDriverStore"))
-                           && File.Exists(Path.Combine(_paths.StagingDir, "guest_setup", "install_guest_tools.ps1"));
 
         return new SystemDiagnosticsReport(
             Checks: checks,
@@ -153,7 +167,51 @@ public sealed class SystemDiagnosticsService
         }, ct);
     }
 
-    private async Task<(DiagnosticCheckResult Check, bool IsAmdGpu)> CheckGpuAsync(CancellationToken ct)
+    public static bool IsStagedGpuMatchingHost(
+        string gpuInfoPath,
+        IReadOnlyList<(string Name, string Version)> activeHostGpus)
+    {
+        if (activeHostGpus.Count == 0 || !File.Exists(gpuInfoPath)) return true;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(gpuInfoPath));
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("Gpus", out var gpusProp) || gpusProp.ValueKind != JsonValueKind.Array)
+            {
+                return true;
+            }
+
+            var stagedNames = gpusProp.EnumerateArray()
+                .Select(e => e.GetString()?.Trim())
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (stagedNames.Count == 0) return true;
+
+            var anyGpuMatches = activeHostGpus.Any(g => stagedNames.Contains(g.Name));
+            if (!anyGpuMatches) return false;
+
+            if (root.TryGetProperty("DriverVersions", out var versProp) && versProp.ValueKind == JsonValueKind.Array)
+            {
+                var stagedVers = versProp.EnumerateArray()
+                    .Select(e => e.GetString()?.Trim())
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (stagedVers.Count > 0 && activeHostGpus.All(g => !string.IsNullOrWhiteSpace(g.Version) && !stagedVers.Contains(g.Version)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private async Task<(DiagnosticCheckResult Check, bool IsAmdGpu, IReadOnlyList<(string Name, string Version)> ActiveGpus)> CheckGpuAsync(CancellationToken ct)
     {
         var drivers = await Task.Run(() =>
         {
@@ -197,6 +255,7 @@ public sealed class SystemDiagnosticsService
         }, ct).ConfigureAwait(false);
 
         var partGpus = await _wmi.GetPartitionableGpuNamesAsync(ct).ConfigureAwait(false);
+        var activeGpus = drivers.Select(d => (d.Name, d.Version)).ToList();
         var primary = drivers.FirstOrDefault();
         var isAmd = drivers.Any(d =>
             d.Provider.Contains("AMD", StringComparison.OrdinalIgnoreCase)
@@ -207,17 +266,17 @@ public sealed class SystemDiagnosticsService
         if (!string.IsNullOrWhiteSpace(primary.Name) && partGpus.Count > 0)
         {
             return (new DiagnosticCheckResult("GPU", DiagnosticState.Ok, $"{primary.Name} • GPU-PV OK",
-                $"[OK] GPU: {primary.Name} ({primary.Provider}, v{primary.Version}, INF: {primary.Inf}), GPU-PV: {string.Join(", ", partGpus)}"), isAmd);
+                $"[OK] GPU: {primary.Name} ({primary.Provider}, v{primary.Version}, INF: {primary.Inf}), GPU-PV: {string.Join(", ", partGpus)}"), isAmd, activeGpus);
         }
 
         if (!string.IsNullOrWhiteSpace(primary.Name))
         {
             return (new DiagnosticCheckResult("GPU", DiagnosticState.Warning, $"{primary.Name}, GPU-PV не обнаружен",
-                $"[!] GPU обнаружен ({primary.Name}, {primary.Provider}), но Msvm_PartitionableGpu не вернул GPU."), isAmd);
+                $"[!] GPU обнаружен ({primary.Name}, {primary.Provider}), но Msvm_PartitionableGpu не вернул GPU."), isAmd, activeGpus);
         }
 
         return (new DiagnosticCheckResult("GPU", DiagnosticState.Error, "Драйвер видеокарты не найден",
-            "[!] Физическая видеокарта с активным драйвером (AMD / NVIDIA / Intel) не найдена."), false);
+            "[!] Физическая видеокарта с активным драйвером (AMD / NVIDIA / Intel) не найдена."), false, activeGpus);
     }
 
     private (DiagnosticCheckResult Check, bool Ready, string BadgeLabel) CheckTools(bool skipStreaming)
