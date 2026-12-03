@@ -13,6 +13,16 @@ public sealed partial class ProxyTestService
     [GeneratedRegex(@"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")]
     private static partial Regex IpOnlyRegex();
 
+    public static Uri BuildSocks5ProxyUri(string server, int port)
+    {
+        var cleanHost = server.Trim();
+        if (IPAddress.TryParse(cleanHost, out var ip) && ip.AddressFamily == AddressFamily.InterNetworkV6 && !cleanHost.StartsWith('['))
+        {
+            cleanHost = $"[{cleanHost}]";
+        }
+        return new Uri($"socks5://{cleanHost}:{port}");
+    }
+
     public async Task<ProxyTestResult> TestEndpointAsync(
         string server,
         int port,
@@ -21,6 +31,9 @@ public sealed partial class ProxyTestService
         int timeoutSeconds = 6,
         CancellationToken cancellationToken = default)
     {
+        var cleanServer = server.Trim();
+        var cleanUser = username?.Trim();
+        var cleanPass = password?.Trim();
         var sw = Stopwatch.StartNew();
 
         try
@@ -31,18 +44,18 @@ public sealed partial class ProxyTestService
 
             using (var tcp = new TcpClient())
             {
-                await tcp.ConnectAsync(server, port, connectCts.Token).ConfigureAwait(false);
+                await tcp.ConnectAsync(cleanServer, port, connectCts.Token).ConfigureAwait(false);
             }
 
             sw.Stop();
             var latencyMs = (int)sw.ElapsedMilliseconds;
 
-            // 2. Native .NET 8 SOCKS5h HTTP check (remote DNS resolution via socks5h://)
-            var proxyUri = new Uri($"socks5h://{server}:{port}");
+            // 2. Native .NET 8 SOCKS5 HTTP check (.NET SocketsHttpHandler uses remote DNS with socks5:// and rejects socks5h://)
+            var proxyUri = BuildSocks5ProxyUri(cleanServer, port);
             var webProxy = new WebProxy(proxyUri);
-            if (!string.IsNullOrEmpty(username))
+            if (!string.IsNullOrEmpty(cleanUser))
             {
-                webProxy.Credentials = new NetworkCredential(username, password ?? string.Empty);
+                webProxy.Credentials = new NetworkCredential(cleanUser, cleanPass ?? string.Empty);
             }
 
             using var handler = new SocketsHttpHandler
@@ -59,6 +72,7 @@ public sealed partial class ProxyTestService
             };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("HyperVWorkstation/2.0");
 
+            Exception? lastHttpError = null;
             try
             {
                 var json = await http.GetStringAsync("https://ipinfo.io/json", cancellationToken).ConfigureAwait(false);
@@ -80,25 +94,42 @@ public sealed partial class ProxyTestService
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
-                // Fallback to api.ipify.org
+                lastHttpError = ex;
             }
 
-            var ipText = (await http.GetStringAsync("https://api.ipify.org", cancellationToken).ConfigureAwait(false)).Trim();
-            if (IpOnlyRegex().IsMatch(ipText))
+            foreach (var fallbackUrl in new[] { "https://api.ipify.org", "https://ifconfig.me/ip" })
             {
-                return new ProxyTestResult(
-                    Success: true,
-                    ExitIp: ipText,
-                    Country: null,
-                    City: null,
-                    Isp: null,
-                    LatencyMs: latencyMs,
-                    Error: null);
+                try
+                {
+                    var ipText = (await http.GetStringAsync(fallbackUrl, cancellationToken).ConfigureAwait(false)).Trim();
+                    if (IpOnlyRegex().IsMatch(ipText))
+                    {
+                        return new ProxyTestResult(
+                            Success: true,
+                            ExitIp: ipText,
+                            Country: null,
+                            City: null,
+                            Isp: null,
+                            LatencyMs: latencyMs,
+                            Error: null);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastHttpError = ex;
+                }
             }
 
-            return new ProxyTestResult(false, null, null, null, null, latencyMs, "Не удалось получить внешний IP через прокси.");
+            var detail = lastHttpError?.InnerException?.Message ?? lastHttpError?.Message;
+            return new ProxyTestResult(
+                false, null, null, null, null, latencyMs,
+                string.IsNullOrWhiteSpace(detail) ? "Не удалось получить внешний IP через прокси." : detail);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -106,11 +137,14 @@ public sealed partial class ProxyTestService
         }
         catch (OperationCanceledException)
         {
-            return new ProxyTestResult(false, null, null, null, null, 0, $"Превышен таймаут подключения ({timeoutSeconds}с) к {server}:{port}.");
+            return new ProxyTestResult(false, null, null, null, null, 0, $"Превышен таймаут подключения ({timeoutSeconds}с) к {cleanServer}:{port}.");
         }
         catch (Exception ex)
         {
-            return new ProxyTestResult(false, null, null, null, null, 0, ex.Message);
+            var msg = ex.InnerException is not null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
+                ? ex.InnerException.Message
+                : ex.Message;
+            return new ProxyTestResult(false, null, null, null, null, 0, msg);
         }
     }
 }

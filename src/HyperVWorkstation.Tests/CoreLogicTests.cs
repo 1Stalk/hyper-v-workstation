@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using HyperVWorkstation.Models;
 using HyperVWorkstation.Services;
@@ -332,5 +334,22 @@ public sealed class CoreLogicTests
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
+    }
+
+    [Theory]
+    [InlineData("202.49.246.171", 51330, "socks5://202.49.246.171:51330/")]
+    [InlineData("proxy.example.com", 1080, "socks5://proxy.example.com:1080/")]
+    [InlineData("2001:db8::1", 1080, "socks5://[2001:db8::1]:1080/")]
+    public void ProxyTestService_BuildSocks5ProxyUri_IsAcceptedBySocketsHttpHandler(string server, int port, string expectedUri)
+    {
+        var uri = ProxyTestService.BuildSocks5ProxyUri(server, port);
+        Assert.Equal(expectedUri, uri.ToString());
+
+        using var handler = new SocketsHttpHandler
+        {
+            Proxy = new WebProxy(uri),
+            UseProxy = true
+        };
+        Assert.NotNull(handler.Proxy);
     }
 }

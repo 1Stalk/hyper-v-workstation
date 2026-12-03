@@ -132,10 +132,9 @@ function Test-ProxyEndpoint {
             "socks5h://" + $Server + ":" + $Port
         }
 
-        $curlCmd = "curl.exe -s --max-time $TimeoutSec -x $proxyUrl https://ipinfo.io/json"
-        $rawJson = Invoke-Expression $curlCmd 2>$null
+        $rawJson = & curl.exe -s --max-time $TimeoutSec -x $proxyUrl "https://ipinfo.io/json" 2>$null
         if ($rawJson) {
-            $info = $rawJson | ConvertFrom-Json -ErrorAction SilentlyContinue
+            $info = ($rawJson -join "`n") | ConvertFrom-Json -ErrorAction SilentlyContinue
             if ($info -and $info.ip) {
                 $result.Success = $true
                 $result.IP = $info.ip
@@ -146,7 +145,7 @@ function Test-ProxyEndpoint {
         }
         if (-not $result.Success) {
             # Fallback simple ip query
-            $curlIp = Invoke-Expression "curl.exe -s --max-time $TimeoutSec -x $proxyUrl https://api.ipify.org" 2>$null
+            $curlIp = (& curl.exe -s --max-time $TimeoutSec -x $proxyUrl "https://api.ipify.org" 2>$null) -join ""
             if ($curlIp -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
                 $result.Success = $true
                 $result.IP = $curlIp.Trim()
